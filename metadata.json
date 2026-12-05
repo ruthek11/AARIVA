@@ -1,0 +1,6 @@
+{
+  "name": "OptiGuide",
+  "description": "Hands-free assistive smart-glasses vision app for ESP32-CAM and VL53L0X/1X sensors with live Gemini Flash-Lite analysis, yellow tactile path detection, voice modes, and a refactored Android Studio Kotlin codebase.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
