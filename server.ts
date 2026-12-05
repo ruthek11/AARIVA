@@ -12,24 +12,43 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const SYSTEM_INSTRUCTION =
-  'You are the eyes for a blind person. Read visible text clearly, identify obstacles or hazards ahead, or describe surroundings in under 15 words. Be direct and use zero filler words.';
+const SYSTEM_INSTRUCTION_FAST =
+  'You are the eyes for a blind person. Identify immediate obstacles, hazards, or surroundings in under 15 words. Be direct, accurate, and use zero filler words.';
 
-const MODE_PROMPTS: Record<string, { label: string; prompt: string }> = {
+const SYSTEM_INSTRUCTION_READING =
+  'You are an ultra-accurate screen and sign reader for a blind person. Transcribe ALL visible text verbatim in natural top-to-bottom, left-to-right reading order (signs, titles, labels, prices, times, platform numbers, warnings, printed lines). Include numbers and units accurately. Use zero filler like "The image shows" or "I see". If truly no text is visible, say "No text visible."';
+
+const MODE_PROMPTS: Record<
+  string,
+  { label: string; prompt: string; maxWords: number; maxTokens: number; system: string }
+> = {
   navigation: {
     label: 'Navigation',
     prompt:
-      'Focus strictly on immediate walking path hazards, steps, curbs, doorways, or moving obstacles ahead.',
+      'Focus strictly on immediate walking path hazards, steps, curbs, doorways, or moving obstacles ahead. Reply in under 15 words.',
+    maxWords: 15,
+    maxTokens: 48,
+    system: SYSTEM_INSTRUCTION_FAST,
   },
   reading: {
     label: 'Reading',
-    prompt: 'Read all visible signs, labels, screens, or printed text clearly and accurately.',
+    prompt:
+      'Read EVERY visible word, sign, label, printed line, number, time, and price accurately in full top-to-bottom order. Do not skip lines or add filler.',
+    maxWords: 60,
+    maxTokens: 200,
+    system: SYSTEM_INSTRUCTION_READING,
   },
   surroundings: {
     label: 'Surroundings',
-    prompt: 'Briefly describe the room, street, objects, or people around the user.',
+    prompt:
+      'Briefly describe the room, street, objects, or people around the user. Reply in under 15 words.',
+    maxWords: 15,
+    maxTokens: 52,
+    system: SYSTEM_INSTRUCTION_FAST,
   },
 };
+
+const noThinkingModels = new Set<string>();
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const ALLOWED_MODELS = [
@@ -181,16 +200,21 @@ async function createServer() {
     let lastMessage = 'Vision analysis failed.';
 
     for (const model of candidates) {
-      try {
-        const promptLines = [
-          `Mode: ${modeSpec.label}. ${modeSpec.prompt}`,
-          distanceMm !== null ? `Front distance sensor reading: ${distanceMm} mm.` : '',
-          'Reply in under 15 words. Be direct with zero filler words.',
-        ]
-          .filter(Boolean)
-          .join(' ');
+      const promptLines = [
+        `Mode: ${modeSpec.label}. ${modeSpec.prompt}`,
+        modeKey !== 'reading' && distanceMm !== null
+          ? `Front distance sensor reading: ${distanceMm} mm.`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
 
-        const response = await ai.models.generateContent({
+      const runVisionCall = (withMinimalConfig: boolean) => {
+        const extraConfig: Record<string, unknown> = {};
+        if (!withMinimalConfig && model.startsWith('gemini-2.5-')) {
+          extraConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
+        return ai.models.generateContent({
           model,
           contents: {
             parts: [
@@ -206,19 +230,40 @@ async function createServer() {
             ],
           },
           config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
+            systemInstruction: modeSpec.system,
+            temperature: 0.1,
+            maxOutputTokens: modeSpec.maxTokens,
+            ...extraConfig,
           },
         });
+      };
+
+      try {
+        let response;
+        const skipExtra = noThinkingModels.has(model);
+        try {
+          response = await runVisionCall(skipExtra);
+        } catch (innerErr: unknown) {
+          const innerMsg = innerErr instanceof Error ? innerErr.message : '';
+          const isKeyErr = /api.?key|API_KEY_INVALID|PERMISSION_DENIED/i.test(innerMsg);
+          if (!skipExtra && getHttpStatusFromError(innerErr) === 400 && !isKeyErr) {
+            noThinkingModels.add(model);
+            response = await runVisionCall(true);
+          } else {
+            throw innerErr;
+          }
+        }
 
         const rawText = (response.text ?? '').trim();
-        const text = trimToMaxWords(rawText, 15);
+        const text = trimToMaxWords(rawText, modeSpec.maxWords);
         const latencyMs = Date.now() - startedAt;
 
         res.json({
-          text: text || 'No clear hazard or text detected.',
+          text: text || (modeKey === 'reading' ? 'No text visible.' : 'No clear hazard detected.'),
           rawText,
           modelUsed: model,
-          fallbackTriggered: skippedModels.length > 0 || (preferredModel !== undefined && preferredModel !== model),
+          fallbackTriggered:
+            skippedModels.length > 0 || (preferredModel !== undefined && preferredModel !== model),
           skippedModels,
           latencyMs,
           mode: modeKey,
@@ -235,7 +280,12 @@ async function createServer() {
           continue;
         }
 
-        if (status === 400 || status === 403) {
+        const isKeyFailure =
+          status === 401 ||
+          status === 403 ||
+          (status === 400 && /api.?key|API_KEY_INVALID/i.test(lastMessage));
+
+        if (isKeyFailure) {
           res.status(status).json({
             error: 'Invalid or unauthorized Gemini API key. Check your key in Settings > Secrets.',
             code: status === 403 ? 'PERMISSION_DENIED' : 'API_KEY_INVALID',
@@ -268,6 +318,181 @@ async function createServer() {
       code: 'UPSTREAM_ERROR',
       skippedModels,
     });
+  });
+
+  const ALLOWED_AUDIO_MIMES = new Set([
+    'audio/webm',
+    'audio/ogg',
+    'audio/mp4',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/wav',
+  ]);
+  const MAX_AUDIO_BYTES = 2 * 1024 * 1024;
+  const VALID_INTENTS = new Set([
+    'wake_aariva',
+    'sleep_aariva',
+    'stop_reading',
+    'start_reading',
+    'read_once',
+    'start_navigation',
+    'navigation_mode',
+    'start_surroundings',
+    'surroundings_mode',
+    'start_loop',
+    'stop_loop',
+    'mute_audio',
+    'unmute_audio',
+    'pause_voice',
+    'resume_voice',
+    'analyze_now',
+    'repeat_last',
+    'read_distance',
+    'read_path',
+    'unknown',
+  ]);
+
+  app.post('/api/voice/command', async (req: Request, res: Response) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'Gemini API key is not configured on the server.',
+        code: 'API_KEY_MISSING',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid JSON body.', code: 'INVALID_BODY' });
+      return;
+    }
+
+    let transcript = typeof body.transcript === 'string' ? body.transcript.trim().slice(0, 300) : '';
+    const rawAudio = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const skipIntent = body.skipIntent === true;
+
+    // Step 1: If audio clip was sent (always-on VAD or manual clip), transcribe via gemini-3.5-transcribe
+    if (rawAudio) {
+      const rawMime =
+        typeof body.mimeType === 'string'
+          ? body.mimeType.split(';')[0].trim().toLowerCase()
+          : 'audio/webm';
+      if (!ALLOWED_AUDIO_MIMES.has(rawMime)) {
+        res.status(400).json({ error: 'Unsupported audio MIME type.', code: 'INVALID_AUDIO_MIME' });
+        return;
+      }
+      const base64Audio = rawAudio.includes(',') ? rawAudio.slice(rawAudio.indexOf(',') + 1) : rawAudio;
+      if (!base64Audio || !/^[A-Za-z0-9+/=\r\n]+$/.test(base64Audio)) {
+        res.status(400).json({ error: 'Invalid base64 audio payload.', code: 'INVALID_AUDIO' });
+        return;
+      }
+      if (Math.floor((base64Audio.length * 3) / 4) > MAX_AUDIO_BYTES) {
+        res.status(413).json({ error: 'Audio clip exceeds 2 MB limit.', code: 'AUDIO_TOO_LARGE' });
+        return;
+      }
+
+      const allAudioModels = [
+        'gemini-3.5-transcribe',
+        'gemini-3.1-flash-lite',
+        'gemini-2.5-flash-lite',
+      ] as const;
+      const nowMs = Date.now();
+      const activeAudioModels = allAudioModels.filter(
+        (m) => (unavailableModelUntil.get(m) ?? 0) <= nowMs
+      );
+      const audioCandidates = activeAudioModels.length > 0 ? activeAudioModels : allAudioModels;
+
+      let transcribed = '';
+      for (const m of audioCandidates) {
+        try {
+          const tRes = await ai.models.generateContent({
+            model: m,
+            contents: {
+              parts: [
+                { inlineData: { mimeType: rawMime, data: base64Audio } },
+                {
+                  text:
+                    'Transcribe ONLY clear, intelligible spoken English words from this audio verbatim with zero commentary or sound tags. ' +
+                    'If a speaker clearly says the name pronounced ah-ree-vah, spell it AARIVA. ' +
+                    'If the audio is silent, faint, mumbled, breathing, clicks, tapping, music, or background noise, return an empty string. Never guess or invent words.',
+                },
+              ],
+            },
+            config: {
+              temperature: 0,
+              maxOutputTokens: 64,
+            },
+          });
+          transcribed = (tRes.text ?? '')
+            .replace(
+              /\[(?:silence|silent|no speech|noise|background noise|music|inaudible|breathing|cough|static|blank_audio)[^\]]*\]/gi,
+              ' '
+            )
+            .replace(
+              /\((?:silence|silent|no speech|noise|background noise|music|inaudible|breathing|cough|static|blank_audio)[^)]*\)/gi,
+              ' '
+            )
+            .replace(/^["'`]+|["'`]+$/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (/^[^a-z0-9]+$/i.test(transcribed)) transcribed = '';
+          break;
+        } catch (err) {
+          const st = getHttpStatusFromError(err);
+          if (st === 404) {
+            unavailableModelUntil.set(m, Date.now() + MODEL_SKIP_MS);
+            continue;
+          }
+          if (st === 400 || st === 429) continue;
+          res.status(st >= 400 && st < 600 ? st : 502).json({
+            error: 'Voice transcription failed. Try speaking again.',
+            code: 'TRANSCRIBE_ERROR',
+          });
+          return;
+        }
+      }
+      transcript = transcribed;
+    }
+
+    if (!transcript || skipIntent) {
+      res.json({ transcript, intent: 'unknown' });
+      return;
+    }
+
+    // Step 2: Classify natural conversational speech into a single strict app command
+    try {
+      const cRes = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: `User said: "${transcript}"`,
+        config: {
+          systemInstruction:
+            'Map the user utterance for the AARIVA blind-assist smart glasses app to ONE intent JSON object {"intent":"<id>"}. ' +
+            'Allowed IDs: wake_aariva (calling "Hey AARIVA" alone), sleep_aariva (go to sleep / standby / that is all), ' +
+            'stop_reading (stop/pause reading, stop talking, be quiet, shut up, enough, cancel, hold on), ' +
+            'start_reading (start/resume continuous reading), read_once (read this sign/text now), ' +
+            'start_navigation (start continuous obstacle navigation), navigation_mode (switch to navigation), ' +
+            'start_surroundings (start describing surroundings), surroundings_mode (describe room/around me), ' +
+            'start_loop (start/resume live loop), stop_loop (pause live loop), ' +
+            'mute_audio (mute TTS sound), unmute_audio (unmute TTS sound), ' +
+            'pause_voice (stop listening to mic), resume_voice (start listening to mic), ' +
+            'analyze_now (scan what is ahead right now), repeat_last (repeat last sentence), ' +
+            'read_distance (tell millimeter distance ahead), read_path (check yellow tactile path alignment), ' +
+            'unknown (unrelated chatter). Negations like "stop reading" MUST return stop_reading.',
+          responseMimeType: 'application/json',
+          temperature: 0,
+          maxOutputTokens: 32,
+        },
+      });
+      const parsed = JSON.parse((cRes.text ?? '{}').trim()) as { intent?: unknown };
+      const intent =
+        typeof parsed.intent === 'string' && VALID_INTENTS.has(parsed.intent)
+          ? parsed.intent
+          : 'unknown';
+      res.json({ transcript, intent });
+    } catch {
+      res.json({ transcript, intent: 'unknown' });
+    }
   });
 
   if (IS_PROD) {

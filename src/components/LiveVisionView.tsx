@@ -2,8 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Camera,
-  Mic,
-  MicOff,
   Pause,
   Play,
   RotateCcw,
@@ -19,18 +17,26 @@ import {
   type TactileAnalysisResult,
 } from '../utils/tactileAnalyzer';
 import {
+  cleanSttTranscript,
+  computeAdaptiveVadThreshold,
   computeBackoffDelay,
   DANGER_COOLDOWN_MS,
   DANGER_THRESHOLD_MM,
   evaluateDistanceAlert,
+  evaluateUtteranceWithWakeWord,
+  isInterruptVoiceAction,
+  isLikelyTtsEcho,
   parseDistanceJson,
-  parseVoiceCommand,
+  pickBestRecognitionAlternative,
+  shouldSkipDuplicateReading,
   TACTILE_COOLDOWN_MS,
   validateEspHost,
   VISION_MODES,
+  type ParsedVoiceAction,
   type VisionMode,
 } from '../utils/assistLogic';
 import { webAudioAssist } from '../utils/webAudioAssist';
+import { VoiceCommandPanel, type SttTranscriptItem } from './VoiceCommandPanel';
 
 type FeedSource = 'simulate' | 'camera' | 'esp32';
 type ModelPreference = 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite' | 'gemini-2.5-flash-lite';
@@ -44,12 +50,24 @@ interface SpeechLogEntry {
   meta?: string;
 }
 
+interface SpeechRecognitionAltLike {
+  transcript: string;
+  confidence?: number;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length?: number;
+  [index: number]: SpeechRecognitionAltLike;
+}
+
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives?: number;
   lang: string;
   onstart: (() => void) | null;
-  onresult: ((event: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+  onresult: ((event: { resultIndex: number; results: ArrayLike<SpeechRecognitionResultLike> }) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
@@ -127,24 +145,36 @@ export function LiveVisionView() {
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
 
-  // Zero-capture AI Vision loop controls
+  // Zero-capture AI Vision loop controls (fast 1.0s default for responsive reading & hazards)
   const [loopActive, setLoopActive] = useState<boolean>(false);
-  const [intervalMs, setIntervalMs] = useState<number>(1750);
+  const [intervalMs, setIntervalMs] = useState<number>(1000);
+  const [ttsRate, setTtsRate] = useState<number>(1.22);
   const [preferredModel, setPreferredModel] = useState<ModelPreference>('gemini-3.5-flash-lite');
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [lastSpokenText, setLastSpokenText] = useState<string>(
-    'Press Start Live Loop or Analyze Frame to run Gemini Flash-Lite vision.'
+    'Say "Hey AARIVA start reading" or press Start Live Loop.'
   );
   const [lastModelMeta, setLastModelMeta] = useState<string>('Ready · On-device tactile active');
   const [visionError, setVisionError] = useState<string | null>(null);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
 
-  // Hands-free Voice recognition
-  const [voiceActive, setVoiceActive] = useState<boolean>(false);
+  // AARIVA always-on Voice listening & live speech-to-text (continuous barge-in + Gemini Auto-STT fallback)
+  const [voiceActive, setVoiceActive] = useState<boolean>(true);
+  const [micStreamLive, setMicStreamLive] = useState<boolean>(false);
+  const [needsMicGesture, setNeedsMicGesture] = useState<boolean>(false);
+  const [micRestartNonce, setMicRestartNonce] = useState<number>(0);
+  const [isAarivaAwake, setIsAarivaAwake] = useState<boolean>(false);
+  const [requireWakeWord, setRequireWakeWord] = useState<boolean>(true);
+  const [vadFallbackActive, setVadFallbackActive] = useState<boolean>(false);
   const [voiceStatus, setVoiceStatus] = useState<string>(
-    'Voice standby · Say Navigation, Reading, Surroundings'
+    'Always-on ready · Say "Hey AARIVA" to activate'
   );
-  const [voiceSupported, setVoiceSupported] = useState<boolean>(true);
+  const [interimTranscript, setInterimTranscript] = useState<string>('');
+  const [heardTranscript, setHeardTranscript] = useState<string>('');
+  const [lastCommandFeedback, setLastCommandFeedback] = useState<string>('');
+  const [transcriptHistory, setTranscriptHistory] = useState<SttTranscriptItem[]>([]);
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [isResolvingIntent, setIsResolvingIntent] = useState<boolean>(false);
 
   // Live tactile HSV reading
   const [tactile, setTactile] = useState<TactileAnalysisResult>({
@@ -172,7 +202,8 @@ export function LiveVisionView() {
 
   // Refs
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fastCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ocrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const espImgRef = useRef<HTMLImageElement | null>(null);
   const loadedImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -182,16 +213,48 @@ export function LiveVisionView() {
   const lastTactileAlertRef = useRef<number>(0);
   const lastTactileGuidanceRef = useRef<string>('');
   const inFlightVisionRef = useRef<boolean>(false);
+  const visionAbortRef = useRef<AbortController | null>(null);
+  const lastAutoVisionRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
   const activeModeRef = useRef<VisionMode>(activeMode);
   const audioEnabledRef = useRef<boolean>(audioEnabled);
+  const ttsRateRef = useRef<number>(ttsRate);
   const distanceMmRef = useRef<number>(distanceMm);
   const preferredModelRef = useRef<ModelPreference>(preferredModel);
+  const isAarivaAwakeRef = useRef<boolean>(isAarivaAwake);
+  const requireWakeWordRef = useRef<boolean>(requireWakeWord);
+  const loopActiveRef = useRef<boolean>(loopActive);
+  const autoSleepTimerRef = useRef<number | null>(null);
+  const userManuallyPausedMicRef = useRef<boolean>(false);
+  const awaitingGestureRef = useRef<boolean>(false);
   const autoObstacleTimerRef = useRef<number | null>(null);
+  const speechEpochRef = useRef<number>(0);
+  const lastSpokenTextRef = useRef<string>(lastSpokenText);
+  const tactileRef = useRef<TactileAnalysisResult>(tactile);
+  const lastResolvedCommandRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const sharedAudioCtxRef = useRef<AudioContext | null>(null);
+  const sharedMicStreamRef = useRef<MediaStream | null>(null);
+  const prewarmedStreamRef = useRef<MediaStream | null>(null);
+  const lastSpeechResultAtRef = useRef<number>(0);
+  const speechRecRunningRef = useRef<boolean>(false);
+  const speechRecActiveEverRef = useRef<boolean>(false);
+  const vadInFlightRef = useRef<boolean>(false);
+  const applyVoiceTranscriptRef = useRef<
+    (
+      rawTranscript: string,
+      options?: { isFinal?: boolean; allowAiFallback?: boolean; checkEcho?: boolean; asyncAudio?: boolean }
+    ) => Promise<void>
+  >(async () => {});
 
+  lastSpokenTextRef.current = lastSpokenText;
+  tactileRef.current = tactile;
   activeModeRef.current = activeMode;
   audioEnabledRef.current = audioEnabled;
+  ttsRateRef.current = ttsRate;
   distanceMmRef.current = distanceMm;
   preferredModelRef.current = preferredModel;
+  isAarivaAwakeRef.current = isAarivaAwake;
+  requireWakeWordRef.current = requireWakeWord;
+  loopActiveRef.current = loopActive;
 
   const activeScene = useMemo(
     () => SIMULATED_SCENES.find((s) => s.id === sceneId) ?? SIMULATED_SCENES[0],
@@ -297,7 +360,7 @@ export function LiveVisionView() {
       }
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false,
         });
         if (cancelled) {
@@ -437,15 +500,57 @@ export function LiveVisionView() {
       }
     }
 
-    // Copy clean frame (before drawing ROI overlays) to hidden analysis canvas for Gemini upload
-    if (!analysisCanvasRef.current) {
-      analysisCanvasRef.current = document.createElement('canvas');
-      analysisCanvasRef.current.width = 480;
-      analysisCanvasRef.current.height = 360;
+    // Copy clean frames (before drawing ROI overlays) for Gemini upload:
+    // - ocrCanvasRef (960x720) preserves sharp small text for Reading mode
+    // - fastCanvasRef (480x360) stays tiny & fast for Navigation/Surroundings
+    if (!fastCanvasRef.current) {
+      fastCanvasRef.current = document.createElement('canvas');
+      fastCanvasRef.current.width = 480;
+      fastCanvasRef.current.height = 360;
     }
-    const cleanCtx = analysisCanvasRef.current.getContext('2d');
-    if (cleanCtx && canReadPixels) {
-      cleanCtx.drawImage(canvas, 0, 0, 480, 360);
+    if (!ocrCanvasRef.current) {
+      ocrCanvasRef.current = document.createElement('canvas');
+      ocrCanvasRef.current.width = 960;
+      ocrCanvasRef.current.height = 720;
+    }
+    const fastCtx = fastCanvasRef.current.getContext('2d');
+    const ocrCtx = ocrCanvasRef.current.getContext('2d');
+    if (canReadPixels) {
+      if (fastCtx) fastCtx.drawImage(canvas, 0, 0, 480, 360);
+      if (ocrCtx) {
+        if (feedSource === 'simulate') {
+          const loadedImg = loadedImagesRef.current.get(activeScene.id);
+          if (loadedImg && loadedImg.naturalWidth > 0) {
+            const iw = loadedImg.naturalWidth;
+            const ih = loadedImg.naturalHeight;
+            const cropTopPx = Math.floor(ih * activeScene.cropTopRatio);
+            const usableH = ih - cropTopPx;
+            if (activeScene.supportsPanDrift) {
+              const windowW = iw * 0.56;
+              const maxShift = (iw - windowW) / 2;
+              const srcX = Math.max(
+                0,
+                Math.min(iw - windowW, (iw - windowW) / 2 + driftOffset * maxShift)
+              );
+              ocrCtx.drawImage(loadedImg, srcX, cropTopPx, windowW, usableH, 0, 0, 960, 720);
+            } else {
+              ocrCtx.drawImage(loadedImg, 0, cropTopPx, iw, usableH, 0, 0, 960, 720);
+            }
+          } else {
+            ocrCtx.drawImage(canvas, 0, 0, 960, 720);
+          }
+        } else if (feedSource === 'camera' && videoRef.current && videoRef.current.videoWidth > 0) {
+          ocrCtx.drawImage(videoRef.current, 0, 0, 960, 720);
+        } else if (feedSource === 'esp32' && espImgRef.current && espImgRef.current.naturalWidth > 0) {
+          try {
+            ocrCtx.drawImage(espImgRef.current, 0, 0, 960, 720);
+          } catch {
+            // Cross-origin stream
+          }
+        } else {
+          ocrCtx.drawImage(canvas, 0, 0, 960, 720);
+        }
+      }
     }
 
     // Run real HSV yellow tactile paving detection on bottom 50% pixels
@@ -546,18 +651,25 @@ export function LiveVisionView() {
     return () => window.clearInterval(id);
   }, [feedSource, renderAndAnalyzeFrame]);
 
-  // Send sampled frame to server-side Gemini Flash-Lite endpoint
+  // Send sampled frame to server-side Gemini Flash-Lite endpoint (high-res OCR for Reading, fast compact for Nav)
   const analyzeCurrentFrame = useCallback(
-    async (manualTrigger = false) => {
-      if (inFlightVisionRef.current) return;
+    async (manualTrigger = false): Promise<void> => {
+      if (inFlightVisionRef.current) {
+        if (!manualTrigger) return;
+        visionAbortRef.current?.abort();
+      }
       renderAndAnalyzeFrame();
 
-      const sourceCanvas = analysisCanvasRef.current ?? canvasRef.current;
+      const modeSnapshot = activeModeRef.current;
+      const isReading = modeSnapshot === 'reading';
+      const sourceCanvas = isReading
+        ? ocrCanvasRef.current ?? canvasRef.current
+        : fastCanvasRef.current ?? canvasRef.current;
       if (!sourceCanvas) return;
 
       let dataUrl = '';
       try {
-        dataUrl = sourceCanvas.toDataURL('image/jpeg', 0.78);
+        dataUrl = sourceCanvas.toDataURL('image/jpeg', isReading ? 0.86 : 0.62);
       } catch {
         setVisionError(
           'Unable to capture frame pixels from ESP32 stream (missing Access-Control-Allow-Origin header on firmware).'
@@ -565,19 +677,22 @@ export function LiveVisionView() {
         return;
       }
 
+      const controller = new AbortController();
+      visionAbortRef.current = controller;
       inFlightVisionRef.current = true;
       setIsAnalyzing(true);
       if (manualTrigger) {
         setVisionError(null);
       }
 
-      const modeSnapshot = activeModeRef.current;
       const distSnapshot = distanceMmRef.current;
+      const epochSnapshot = speechEpochRef.current;
 
       try {
         const res = await fetch('/api/vision/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             imageBase64: dataUrl,
             mimeType: 'image/jpeg',
@@ -605,201 +720,1256 @@ export function LiveVisionView() {
             text: message,
             meta: payload.code || `HTTP ${res.status}`,
           });
-          if (payload.code === 'API_KEY_MISSING' || payload.code === 'API_KEY_INVALID' || payload.code === 'PERMISSION_DENIED') {
+          if (
+            payload.code === 'API_KEY_MISSING' ||
+            payload.code === 'API_KEY_INVALID' ||
+            payload.code === 'PERMISSION_DENIED'
+          ) {
             setLoopActive(false);
           }
+          return;
+        }
+
+        // If user said "stop reading" while this request was in flight, discard stale output
+        if (epochSnapshot !== speechEpochRef.current) {
           return;
         }
 
         const spoken = (payload.text || '').trim();
         setVisionError(null);
         if (spoken) {
-          setLastSpokenText(spoken);
-          const modelNote = `${payload.modelUsed ?? 'gemini-3.1-flash-lite'}${
+          const now = Date.now();
+          const isDuplicate =
+            !manualTrigger &&
+            shouldSkipDuplicateReading(
+              spoken,
+              lastAutoVisionRef.current.text,
+              now,
+              lastAutoVisionRef.current.at
+            );
+
+          const modelNote = `${payload.modelUsed ?? 'gemini-3.5-flash-lite'}${
             payload.fallbackTriggered ? ' (fallback)' : ''
-          } · ${payload.latencyMs ?? 0}ms`;
+          } · ${payload.latencyMs ?? 0}ms${isReading ? ' · HD OCR' : ''}`;
           setLastModelMeta(modelNote);
-          appendLog({
-            category: 'Vision',
-            mode: modeSnapshot,
-            text: spoken,
-            meta: modelNote,
-          });
-          if (audioEnabledRef.current && Date.now() - lastDangerAlertRef.current > 2000) {
-            webAudioAssist.speak(spoken, { flush: manualTrigger, enabled: true });
+          setLastSpokenText(spoken);
+
+          if (!isDuplicate) {
+            lastAutoVisionRef.current = { text: spoken, at: now };
+            appendLog({
+              category: 'Vision',
+              mode: modeSnapshot,
+              text: spoken,
+              meta: modelNote,
+            });
+            if (audioEnabledRef.current && now - lastDangerAlertRef.current > 2000) {
+              webAudioAssist.speak(spoken, {
+                flush: manualTrigger || isReading,
+                enabled: true,
+                rate: ttsRateRef.current,
+              });
+            }
           }
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
         const msg = err instanceof Error ? err.message : 'Network error calling vision backend.';
         setVisionError(msg);
         appendLog({ category: 'Error', text: msg });
       } finally {
-        inFlightVisionRef.current = false;
-        setIsAnalyzing(false);
+        if (visionAbortRef.current === controller) {
+          visionAbortRef.current = null;
+          inFlightVisionRef.current = false;
+          setIsAnalyzing(false);
+        }
       }
     },
     [appendLog, renderAndAnalyzeFrame]
   );
 
-  // Automatic 1.5s–2.0s Zero-Capture Loop
+  // Fast chained zero-capture loop (fires next check immediately after interval without dead gaps)
   useEffect(() => {
     if (!loopActive) return;
-    analyzeCurrentFrame(false);
-    const id = window.setInterval(() => {
-      analyzeCurrentFrame(false);
-    }, intervalMs);
-    return () => window.clearInterval(id);
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const tick = async () => {
+      if (cancelled) return;
+      const started = Date.now();
+      await analyzeCurrentFrame(false);
+      if (cancelled) return;
+      const elapsed = Date.now() - started;
+      const waitMs = Math.max(150, intervalMs - elapsed);
+      timerId = window.setTimeout(() => {
+        void tick();
+      }, waitMs);
+    };
+
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, [loopActive, intervalMs, activeMode, analyzeCurrentFrame]);
 
-  // Apply parsed voice action cleanly (shared by Web Speech API and quick-test voice buttons)
-  const applyVoiceTranscript = useCallback(
-    (transcript: string) => {
-      const action = parseVoiceCommand(transcript);
-      if (!action) return;
+  // Append live finalized speech-to-text entry to the rolling transcript box
+  const recordSttEntry = useCallback((text: string, action?: string, woke?: boolean) => {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    setTranscriptHistory((prev) => {
+      const top = prev[0];
+      if (top && top.text.toLowerCase() === cleaned.toLowerCase()) {
+        if (action && top.action !== action) {
+          return [{ ...top, action, woke: woke ?? top.woke }, ...prev.slice(1)];
+        }
+        return prev;
+      }
+      return [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          time: formatClock(),
+          text: cleaned,
+          action,
+          woke,
+        },
+        ...prev.slice(0, 14),
+      ];
+    });
+  }, []);
 
-      if (action.type === 'mode') {
-        setActiveMode(action.mode);
-        const label = VISION_MODES.find((m) => m.id === action.mode)?.label ?? action.mode;
-        webAudioAssist.speak(`${label} mode`, { flush: true, enabled: audioEnabledRef.current });
-        appendLog({ category: 'Voice', text: `Switched to ${label} mode`, meta: `"${transcript}"` });
-      } else if (action.type === 'pause_voice') {
-        setVoiceActive(false);
-        setVoiceStatus('Voice paused');
-        webAudioAssist.speak('Voice listening paused', { flush: true, enabled: audioEnabledRef.current });
-        appendLog({ category: 'Voice', text: 'Voice listening paused', meta: `"${transcript}"` });
-      } else if (action.type === 'resume_voice') {
+  // Automatically return AARIVA quietly to wake-word standby after 12s of idle time
+  const clearAutoSleepTimer = useCallback(() => {
+    if (autoSleepTimerRef.current !== null) {
+      window.clearTimeout(autoSleepTimerRef.current);
+      autoSleepTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoSleep = useCallback(() => {
+    clearAutoSleepTimer();
+    if (!requireWakeWordRef.current) return;
+    autoSleepTimerRef.current = window.setTimeout(() => {
+      autoSleepTimerRef.current = null;
+      if (!requireWakeWordRef.current || !isAarivaAwakeRef.current) return;
+      isAarivaAwakeRef.current = false;
+      setIsAarivaAwake(false);
+      setVoiceStatus('Always listening · Say "Hey AARIVA"');
+    }, 12000);
+  }, [clearAutoSleepTimer]);
+
+  // Execute a resolved ParsedVoiceAction across UI state, loop, and speech engine
+  const executeVoiceAction = useCallback(
+    (
+      action: NonNullable<ParsedVoiceAction>,
+      rawTranscript: string,
+      options: { viaAi?: boolean; wokeNow?: boolean } = {}
+    ): string | null => {
+      const { viaAi = false, wokeNow = false } = options;
+      const actionKey = JSON.stringify(action);
+      const now = Date.now();
+      if (
+        actionKey === lastResolvedCommandRef.current.key &&
+        now - lastResolvedCommandRef.current.at < 950
+      ) {
+        return null;
+      }
+      lastResolvedCommandRef.current = { key: actionKey, at: now };
+
+      const originMeta = viaAi
+        ? `"${rawTranscript}" · AI intent`
+        : wokeNow
+        ? `"${rawTranscript}" · Hey AARIVA`
+        : `"${rawTranscript}"`;
+
+      if (action.type === 'wake_aariva') {
+        isAarivaAwakeRef.current = true;
+        setIsAarivaAwake(true);
         setVoiceActive(true);
-        webAudioAssist.speak('Voice listening active', { flush: true, enabled: audioEnabledRef.current });
-      } else if (action.type === 'analyze_now') {
-        analyzeCurrentFrame(true);
-        appendLog({ category: 'Voice', text: 'Triggered immediate frame scan', meta: `"${transcript}"` });
-      } else if (action.type === 'toggle_loop') {
-        setLoopActive(action.active);
-        webAudioAssist.speak(action.active ? 'Live loop started' : 'Live loop paused', {
+        userManuallyPausedMicRef.current = false;
+        scheduleAutoSleep();
+        const msg = 'AARIVA activated · Listening (12s)';
+        setLastCommandFeedback(msg);
+        setVoiceStatus('AARIVA active · Say a command (auto-standby 12s)');
+        webAudioAssist.playConfirmChime('wake');
+        webAudioAssist.speak('Listening', {
           flush: true,
           enabled: audioEnabledRef.current,
+          rate: ttsRateRef.current,
         });
+        appendLog({ category: 'Voice', text: msg, meta: originMeta });
+        return msg;
       }
+
+      if (action.type === 'sleep_aariva') {
+        clearAutoSleepTimer();
+        isAarivaAwakeRef.current = false;
+        setIsAarivaAwake(false);
+        const msg = 'AARIVA standby (listening for "Hey AARIVA")';
+        setLastCommandFeedback('Standby mode');
+        setVoiceStatus('Always listening · Say "Hey AARIVA"');
+        webAudioAssist.playConfirmChime('stop');
+        webAudioAssist.speak('Standing by', {
+          flush: true,
+          enabled: audioEnabledRef.current,
+          rate: ttsRateRef.current,
+        });
+        appendLog({ category: 'Voice', text: msg, meta: originMeta });
+        return 'Standby mode';
+      }
+
+      // Keep the 12s active window alive when the user issues real commands while awake
+      if (isAarivaAwakeRef.current && action.type !== 'pause_voice') {
+        scheduleAutoSleep();
+      }
+
+      if (action.type === 'stop_reading') {
+        // Bump epoch and abort in-flight Gemini HTTP call immediately
+        speechEpochRef.current += 1;
+        visionAbortRef.current?.abort();
+        setLoopActive(false);
+        webAudioAssist.stopSpeech();
+        if (audioEnabledRef.current) {
+          webAudioAssist.playConfirmChime('stop');
+          webAudioAssist.speak('Stopped reading', {
+            flush: true,
+            enabled: true,
+            rate: ttsRateRef.current,
+          });
+        }
+        const summary = `${action.label} & paused loop`;
+        setLastCommandFeedback(summary);
+        setLastSpokenText('Reading paused. Say "Hey AARIVA start reading" or press Start Live Loop.');
+        appendLog({ category: 'Voice', text: summary, meta: originMeta });
+        return summary;
+      }
+
+      if (action.type === 'set_audio') {
+        setAudioEnabled(action.enabled);
+        if (!action.enabled) {
+          speechEpochRef.current += 1;
+          webAudioAssist.stopSpeech();
+          setLastCommandFeedback('Audio muted');
+          appendLog({ category: 'Voice', text: 'TTS audio muted', meta: originMeta });
+          return 'Audio muted';
+        }
+        webAudioAssist.playConfirmChime('ack');
+        webAudioAssist.speak('Audio on', {
+          flush: true,
+          enabled: true,
+          rate: ttsRateRef.current,
+        });
+        setLastCommandFeedback('Audio unmuted');
+        appendLog({ category: 'Voice', text: 'TTS audio unmuted', meta: originMeta });
+        return 'Audio unmuted';
+      }
+
+      if (action.type === 'mode') {
+        lastAutoVisionRef.current = { text: '', at: 0 };
+        visionAbortRef.current?.abort();
+        activeModeRef.current = action.mode;
+        setActiveMode(action.mode);
+        const label = VISION_MODES.find((m) => m.id === action.mode)?.label ?? action.mode;
+        if (!audioEnabledRef.current && (action.startLoop || action.autoScan)) {
+          audioEnabledRef.current = true;
+          setAudioEnabled(true);
+        }
+        webAudioAssist.playConfirmChime(wokeNow ? 'wake' : 'ack');
+
+        if (action.startLoop) {
+          setLoopActive(true);
+          const feedback = `Started ${label} mode & live loop`;
+          setLastCommandFeedback(feedback);
+          webAudioAssist.speak(`Starting ${label}`, {
+            flush: true,
+            enabled: audioEnabledRef.current,
+            rate: ttsRateRef.current,
+          });
+          appendLog({ category: 'Voice', text: feedback, meta: originMeta });
+          return feedback;
+        }
+        if (action.autoScan) {
+          const feedback = `${label} mode · scanning frame`;
+          setLastCommandFeedback(feedback);
+          webAudioAssist.speak(`${label} mode`, {
+            flush: true,
+            enabled: audioEnabledRef.current,
+            rate: ttsRateRef.current,
+          });
+          appendLog({ category: 'Voice', text: feedback, meta: originMeta });
+          window.setTimeout(() => void analyzeCurrentFrame(true), 40);
+          return feedback;
+        }
+        const feedback = `Switched to ${label} mode`;
+        setLastCommandFeedback(feedback);
+        webAudioAssist.speak(`${label} mode`, {
+          flush: true,
+          enabled: audioEnabledRef.current,
+          rate: ttsRateRef.current,
+        });
+        appendLog({ category: 'Voice', text: feedback, meta: originMeta });
+        return feedback;
+      }
+
+      if (action.type === 'pause_voice') {
+        // Put AARIVA back into always-listening standby without speaking the wake word aloud
+        clearAutoSleepTimer();
+        isAarivaAwakeRef.current = false;
+        setIsAarivaAwake(false);
+        setVoiceStatus('Always listening · Say "Hey AARIVA"');
+        setLastCommandFeedback('AARIVA standby');
+        webAudioAssist.playConfirmChime('stop');
+        webAudioAssist.speak('Standing by', {
+          flush: true,
+          enabled: audioEnabledRef.current,
+          rate: ttsRateRef.current,
+        });
+        appendLog({ category: 'Voice', text: 'AARIVA entered wake-word standby', meta: originMeta });
+        return 'AARIVA standby';
+      }
+
+      if (action.type === 'resume_voice') {
+        userManuallyPausedMicRef.current = false;
+        setVoiceActive(true);
+        isAarivaAwakeRef.current = true;
+        setIsAarivaAwake(true);
+        scheduleAutoSleep();
+        setLastCommandFeedback('Listening');
+        webAudioAssist.playConfirmChime('wake');
+        webAudioAssist.speak('Listening', {
+          flush: true,
+          enabled: audioEnabledRef.current,
+          rate: ttsRateRef.current,
+        });
+        appendLog({ category: 'Voice', text: 'Voice listening active', meta: originMeta });
+        return 'Listening';
+      }
+
+      if (action.type === 'toggle_loop') {
+        if (!action.active) {
+          speechEpochRef.current += 1;
+          visionAbortRef.current?.abort();
+          webAudioAssist.stopSpeech();
+        } else {
+          lastAutoVisionRef.current = { text: '', at: 0 };
+        }
+        setLoopActive(action.active);
+        const msg = action.active ? 'Live loop started' : 'Live loop paused';
+        setLastCommandFeedback(msg);
+        webAudioAssist.playConfirmChime(action.active ? 'ack' : 'stop');
+        webAudioAssist.speak(msg, {
+          flush: true,
+          enabled: audioEnabledRef.current,
+          rate: ttsRateRef.current,
+        });
+        appendLog({ category: 'Voice', text: msg, meta: originMeta });
+        return msg;
+      }
+
+      if (action.type === 'analyze_now') {
+        lastAutoVisionRef.current = { text: '', at: 0 };
+        setLastCommandFeedback('Scanning frame now');
+        webAudioAssist.playConfirmChime('ack');
+        void analyzeCurrentFrame(true);
+        appendLog({ category: 'Voice', text: 'Triggered immediate frame scan', meta: originMeta });
+        return 'Scanning frame now';
+      }
+
+      if (action.type === 'repeat_last') {
+        const msg = lastSpokenTextRef.current;
+        setLastCommandFeedback('Repeated last output');
+        webAudioAssist.speak(msg, { flush: true, enabled: true, rate: ttsRateRef.current });
+        appendLog({ category: 'Voice', text: `Repeated: ${msg}`, meta: originMeta });
+        return 'Repeated last output';
+      }
+
+      if (action.type === 'read_distance') {
+        const mm = distanceMmRef.current;
+        const meters = (mm / 1000).toFixed(1);
+        const msg =
+          mm < DANGER_THRESHOLD_MM
+            ? `Obstacle ${mm} millimeters ahead. Stop.`
+            : `${mm} millimeters clear ahead, about ${meters} meters.`;
+        setLastCommandFeedback(`Distance: ${mm} mm`);
+        setLastSpokenText(msg);
+        webAudioAssist.speak(msg, { flush: true, enabled: true, rate: ttsRateRef.current });
+        appendLog({ category: 'Voice', text: msg, meta: originMeta });
+        return `Distance: ${mm} mm`;
+      }
+
+      if (action.type === 'read_path') {
+        const g = tactileRef.current.guidance;
+        setLastCommandFeedback(`Path: ${g}`);
+        webAudioAssist.speak(g, { flush: true, enabled: true, rate: ttsRateRef.current });
+        appendLog({ category: 'Voice', text: `Path status: ${g}`, meta: originMeta });
+        return `Path: ${g}`;
+      }
+      return null;
     },
-    [analyzeCurrentFrame, appendLog]
+    [analyzeCurrentFrame, appendLog, clearAutoSleepTimer, scheduleAutoSleep]
   );
 
-  // Hands-free Web SpeechRecognition with exponential backoff + TTS echo suppression
+  // Convert server intent ID into typed ParsedVoiceAction
+  const intentIdToAction = useCallback((intent: string): ParsedVoiceAction => {
+    switch (intent) {
+      case 'wake_aariva':
+        return { type: 'wake_aariva' };
+      case 'sleep_aariva':
+        return { type: 'sleep_aariva' };
+      case 'stop_reading':
+        return { type: 'stop_reading', label: 'Stopped reading' };
+      case 'start_reading':
+        return { type: 'mode', mode: 'reading', startLoop: true, autoScan: true };
+      case 'read_once':
+        return { type: 'mode', mode: 'reading', startLoop: false, autoScan: true };
+      case 'start_navigation':
+        return { type: 'mode', mode: 'navigation', startLoop: true, autoScan: true };
+      case 'navigation_mode':
+        return { type: 'mode', mode: 'navigation', startLoop: false, autoScan: false };
+      case 'start_surroundings':
+        return { type: 'mode', mode: 'surroundings', startLoop: true, autoScan: true };
+      case 'surroundings_mode':
+        return { type: 'mode', mode: 'surroundings', startLoop: false, autoScan: true };
+      case 'start_loop':
+        return { type: 'toggle_loop', active: true };
+      case 'stop_loop':
+        return { type: 'toggle_loop', active: false };
+      case 'mute_audio':
+        return { type: 'set_audio', enabled: false };
+      case 'unmute_audio':
+        return { type: 'set_audio', enabled: true };
+      case 'pause_voice':
+        return { type: 'pause_voice' };
+      case 'resume_voice':
+        return { type: 'resume_voice' };
+      case 'analyze_now':
+        return { type: 'analyze_now' };
+      case 'repeat_last':
+        return { type: 'repeat_last' };
+      case 'read_distance':
+        return { type: 'read_distance' };
+      case 'read_path':
+        return { type: 'read_path' };
+      default:
+        return null;
+    }
+  }, []);
+
+  // Process any live voice transcript with STRICT final-only "Hey AARIVA" wake gating + 6s TTS echo filter
+  const applyVoiceTranscript = useCallback(
+    async (
+      rawTranscript: string,
+      options: { isFinal?: boolean; allowAiFallback?: boolean; checkEcho?: boolean; asyncAudio?: boolean } = {}
+    ) => {
+      const { isFinal = true, allowAiFallback = true, checkEcho = false, asyncAudio = false } = options;
+      const cleaned = rawTranscript.trim();
+      if (!cleaned) return;
+
+      if (checkEcho) {
+        const echoWindowMs = asyncAudio ? 6000 : 1200;
+        const recentTexts = webAudioAssist.getRecentSpokenTexts(echoWindowMs);
+        const recentActive = webAudioAssist.isSpeakingOrRecent(echoWindowMs);
+        if (isLikelyTtsEcho(cleaned, recentTexts.length > 0 ? recentTexts : webAudioAssist.getLastSpokenText(), recentActive)) {
+          return;
+        }
+      }
+
+      if (!isFinal) {
+        setInterimTranscript(cleaned);
+      } else {
+        setInterimTranscript('');
+        setHeardTranscript(cleaned);
+      }
+
+      const gated = evaluateUtteranceWithWakeWord(cleaned, {
+        requireWakeWord: requireWakeWordRef.current,
+        isAwake: isAarivaAwakeRef.current,
+      });
+
+      // For unstable interim partial transcripts: NEVER wake AARIVA or run mode commands.
+      // Only allow explicit multi-word stop barge-in while the loop or TTS is actively speaking.
+      if (!isFinal) {
+        const activelyOutputting = loopActiveRef.current || webAudioAssist.getIsSpeaking();
+        if (
+          activelyOutputting &&
+          gated.action &&
+          isInterruptVoiceAction(gated.action) &&
+          cleaned.split(/\s+/).length >= 2
+        ) {
+          setHeardTranscript(cleaned);
+          executeVoiceAction(gated.action, cleaned, { viaAi: false, wokeNow: false });
+        }
+        return;
+      }
+
+      // 1. In standby without strict "Hey AARIVA": only permit urgent barge-in if loop/TTS is active
+      //    (or an explicit multi-word phrase like "stop reading" / "mute audio").
+      if (!gated.shouldRunCommand) {
+        setLastCommandFeedback('Standby · Say "Hey AARIVA"');
+        recordSttEntry(cleaned, 'standby');
+        return;
+      }
+
+      if (
+        requireWakeWordRef.current &&
+        !isAarivaAwakeRef.current &&
+        !gated.wokeNow &&
+        gated.action &&
+        isInterruptVoiceAction(gated.action)
+      ) {
+        const isMultiWord = cleaned.split(/\s+/).length >= 2;
+        const activelyOutputting = loopActiveRef.current || webAudioAssist.isSpeakingOrRecent(1000);
+        if (!isMultiWord && !activelyOutputting) {
+          setLastCommandFeedback('Standby · Say "Hey AARIVA"');
+          recordSttEntry(cleaned, 'standby');
+          return;
+        }
+      }
+
+      // Wake AARIVA ONLY on a finalized transcript containing strict "Hey AARIVA"
+      if (gated.wokeNow && !isAarivaAwakeRef.current) {
+        isAarivaAwakeRef.current = true;
+        setIsAarivaAwake(true);
+        scheduleAutoSleep();
+        setVoiceStatus('AARIVA active · Say a command (auto-standby 12s)');
+      }
+
+      // 2. Instant local deterministic command parser (zero latency)
+      if (gated.action) {
+        const hasUnparsedWakeRemainder =
+          gated.wokeNow && gated.action.type === 'wake_aariva' && gated.commandText.length >= 3;
+
+        if (!hasUnparsedWakeRemainder) {
+          setHeardTranscript(cleaned);
+          const resultLabel = executeVoiceAction(gated.action, cleaned, {
+            viaAi: false,
+            wokeNow: gated.wokeNow,
+          });
+          recordSttEntry(cleaned, resultLabel ?? undefined, gated.wokeNow);
+          return;
+        }
+      }
+
+      // 3. Conversational natural-language fallback via /api/voice/command (final utterance only, while awake)
+      const queryText = gated.commandText || cleaned;
+      if (allowAiFallback && queryText.length >= 4 && (isAarivaAwakeRef.current || gated.wokeNow || !requireWakeWordRef.current)) {
+        setIsResolvingIntent(true);
+        try {
+          const res = await fetch('/api/voice/command', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ transcript: queryText }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { intent?: string };
+            // Never let AI intent invent a wake_aariva activation without explicit "Hey AARIVA"
+            if (data.intent && data.intent !== 'wake_aariva') {
+              const mapped = intentIdToAction(data.intent);
+              if (mapped) {
+                const label = executeVoiceAction(mapped, cleaned, {
+                  viaAi: true,
+                  wokeNow: gated.wokeNow,
+                });
+                recordSttEntry(cleaned, label ?? undefined, gated.wokeNow);
+                return;
+              }
+            }
+          }
+          if (gated.wokeNow) {
+            const label = executeVoiceAction({ type: 'wake_aariva' }, cleaned, { wokeNow: true });
+            recordSttEntry(cleaned, label ?? 'Woke AARIVA', true);
+          } else {
+            setLastCommandFeedback('Transcribed');
+            recordSttEntry(cleaned);
+          }
+        } catch {
+          setLastCommandFeedback('Transcribed');
+          recordSttEntry(cleaned);
+        } finally {
+          setIsResolvingIntent(false);
+        }
+      } else {
+        recordSttEntry(cleaned);
+      }
+    },
+    [executeVoiceAction, intentIdToAction, recordSttEntry, scheduleAutoSleep]
+  );
+
+  // Keep stable ref so always-on mic effects NEVER tear down on slider, scene, mode, or loop updates
+  applyVoiceTranscriptRef.current = applyVoiceTranscript;
+
+  // Acquire microphone directly inside a user gesture when browser blocks auto-start on initial load
+  const unlockMicrophoneNow = useCallback(() => {
+    userManuallyPausedMicRef.current = false;
+    awaitingGestureRef.current = false;
+    setNeedsMicGesture(false);
+    setVoiceActive(true);
+
+    const existingCtx = sharedAudioCtxRef.current;
+    if (existingCtx && existingCtx.state === 'suspended') {
+      existingCtx.resume().catch(() => {});
+    }
+
+    const hasLiveTrack =
+      sharedMicStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live') ?? false;
+    if (!hasLiveTrack && navigator.mediaDevices?.getUserMedia) {
+      navigator.mediaDevices
+        .getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        })
+        .catch(() => navigator.mediaDevices.getUserMedia({ audio: true }))
+        .then((stream) => {
+          if (userManuallyPausedMicRef.current) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          if (prewarmedStreamRef.current) {
+            prewarmedStreamRef.current.getTracks().forEach((t) => t.stop());
+          }
+          prewarmedStreamRef.current = stream;
+          setNeedsMicGesture(false);
+          setMicRestartNonce((n) => n + 1);
+        })
+        .catch(() => {
+          awaitingGestureRef.current = true;
+          setNeedsMicGesture(true);
+          setVoiceStatus('Microphone permission denied — allow mic in browser bar');
+        });
+    } else {
+      setMicRestartNonce((n) => n + 1);
+    }
+  }, []);
+
+  // Continuous live microphone RMS meter + adaptive zero-gap rolling-window Gemini Auto-STT + silent-stall watchdog
   useEffect(() => {
-    if (!voiceActive) return;
+    if (!voiceActive) {
+      setMicLevel(0);
+      setMicStreamLive(false);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) return;
+
+    let cancelled = false;
+    let meterStream: MediaStream | null = null;
+    let audioCtx: AudioContext | null = null;
+    let timerId: number | null = null;
+    let watchdogId: number | null = null;
+
+    // Rolling MediaRecorder keeps full valid container header + pre-speech audio so first syllables are never clipped
+    let vadRecorder: MediaRecorder | null = null;
+    let vadChunks: BlobPart[] = [];
+    let vadWindowStartedAt = 0;
+    let vadSpeechStartedAt = 0;
+    let vadLastSpeechAt = 0;
+    let vadWindowHasSpeech = false;
+    let vadRecyclingSilent = false;
+    let pendingUpload: { blob: Blob; mimeType: string } | null = null;
+
+    // Adaptive ambient noise floor, consecutive-frame click filter, & conservative stall detector
+    let noiseFloor = 0.008;
+    let consecutiveSpeechTicks = 0;
+    let sustainedSpeechMs = 0;
+    let stallTriggeredAt = 0;
+
+    const uploadVadBlob = async (blob: Blob, mimeType: string) => {
+      if (cancelled || blob.size < 900) return;
+      if (vadInFlightRef.current) {
+        // Keep only the freshest waiting utterance so back-to-back commands stay responsive
+        pendingUpload = { blob, mimeType };
+        return;
+      }
+
+      vadInFlightRef.current = true;
+      setInterimTranscript('Listening · converting speech');
+      try {
+        const base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('read failed'));
+          reader.readAsDataURL(blob);
+        });
+        const res = await fetch('/api/voice/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: base64,
+            mimeType,
+            skipIntent: true,
+          }),
+        });
+        if (!cancelled && res.ok) {
+          const data = (await res.json()) as { transcript?: string };
+          const text = cleanSttTranscript(data.transcript || '');
+          if (text) {
+            await applyVoiceTranscriptRef.current(text, {
+              isFinal: true,
+              allowAiFallback: true,
+              checkEcho: true,
+              asyncAudio: true,
+            });
+          } else {
+            setInterimTranscript('');
+          }
+        } else if (!cancelled) {
+          setInterimTranscript('');
+        }
+      } catch {
+        if (!cancelled) setInterimTranscript('');
+      } finally {
+        vadInFlightRef.current = false;
+        if (!cancelled && pendingUpload) {
+          const next = pendingUpload;
+          pendingUpload = null;
+          void uploadVadBlob(next.blob, next.mimeType);
+        }
+      }
+    };
+
+    const preferredMime =
+      typeof MediaRecorder !== 'undefined'
+        ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'].find((m) =>
+            MediaRecorder.isTypeSupported(m)
+          )
+        : undefined;
+
+    const startRollingRecorder = () => {
+      if (cancelled || !vadFallbackActive || !meterStream || typeof MediaRecorder === 'undefined') {
+        return;
+      }
+      const liveTrack = meterStream.getAudioTracks().some((t) => t.readyState === 'live');
+      if (!liveTrack) return;
+      if (vadRecorder && vadRecorder.state === 'recording') return;
+
+      try {
+        const rec = preferredMime
+          ? new MediaRecorder(meterStream, { mimeType: preferredMime })
+          : new MediaRecorder(meterStream);
+        vadChunks = [];
+        vadWindowStartedAt = Date.now();
+        vadSpeechStartedAt = 0;
+        vadLastSpeechAt = 0;
+        vadWindowHasSpeech = false;
+        vadRecyclingSilent = false;
+
+        rec.ondataavailable = (ev) => {
+          if (ev.data.size > 0) vadChunks.push(ev.data);
+        };
+
+        rec.onstop = () => {
+          const captured = vadChunks;
+          const hadSpeech = vadWindowHasSpeech && !vadRecyclingSilent;
+          const mimeType = (rec.mimeType || 'audio/webm').split(';')[0];
+          vadChunks = [];
+          vadWindowHasSpeech = false;
+          vadRecyclingSilent = false;
+          if (vadRecorder === rec) {
+            vadRecorder = null;
+          }
+
+          // Immediately open the next rolling window FIRST so there is 0ms deaf gap during upload
+          if (!cancelled && vadFallbackActive) {
+            startRollingRecorder();
+          }
+
+          if (!cancelled && hadSpeech && captured.length > 0) {
+            const blob = new Blob(captured, { type: mimeType });
+            if (blob.size >= 450) {
+              void uploadVadBlob(blob, mimeType);
+            }
+          }
+        };
+
+        rec.start(250);
+        vadRecorder = rec;
+      } catch {
+        vadRecorder = null;
+      }
+    };
+
+    const stopRollingRecorder = (discardAsSilent: boolean) => {
+      if (vadRecorder && vadRecorder.state === 'recording') {
+        vadRecyclingSilent = discardAsSilent;
+        try {
+          vadRecorder.stop();
+        } catch {
+          vadRecorder = null;
+        }
+      }
+    };
+
+    const handleVisibilityOrDevice = () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      if (meterStream) {
+        const alive = meterStream.getAudioTracks().some((t) => t.readyState === 'live');
+        if (!alive) {
+          setMicRestartNonce((n) => n + 1);
+        } else if (vadFallbackActive && (!vadRecorder || vadRecorder.state !== 'recording')) {
+          startRollingRecorder();
+        }
+      }
+    };
+
+    async function startMeterAndRollingVad() {
+      try {
+        if (
+          prewarmedStreamRef.current &&
+          prewarmedStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+        ) {
+          meterStream = prewarmedStreamRef.current;
+          prewarmedStreamRef.current = null;
+        } else {
+          try {
+            meterStream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+          } catch {
+            meterStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          }
+        }
+
+        if (cancelled) {
+          meterStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        sharedMicStreamRef.current = meterStream;
+        awaitingGestureRef.current = false;
+        setNeedsMicGesture(false);
+        setMicStreamLive(true);
+
+        for (const track of meterStream.getAudioTracks()) {
+          track.onended = () => {
+            if (!cancelled && !userManuallyPausedMicRef.current) {
+              setMicStreamLive(false);
+              window.setTimeout(() => {
+                if (!cancelled && !userManuallyPausedMicRef.current) {
+                  setMicRestartNonce((n) => n + 1);
+                }
+              }, 400);
+            }
+          };
+        }
+
+        if (vadFallbackActive) {
+          setVoiceStatus(
+            isAarivaAwakeRef.current || !requireWakeWordRef.current
+              ? 'Always listening (Gemini STT) · Say any command'
+              : 'Always listening (Gemini STT) · Say "Hey AARIVA"'
+          );
+          startRollingRecorder();
+        }
+
+        const Ctx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!Ctx) return;
+
+        audioCtx = new Ctx();
+        sharedAudioCtxRef.current = audioCtx;
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+
+        const source = audioCtx.createMediaStreamSource(meterStream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        analyser.smoothingTimeConstant = 0.25;
+        source.connect(analyser);
+        const samples = new Uint8Array(analyser.frequencyBinCount);
+
+        timerId = window.setInterval(() => {
+          if (cancelled || !audioCtx) return;
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
+
+          analyser.getByteTimeDomainData(samples);
+          let sumSq = 0;
+          for (let i = 0; i < samples.length; i++) {
+            const norm = (samples[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / samples.length);
+          const threshold = computeAdaptiveVadThreshold(noiseFloor);
+          const ttsActive = webAudioAssist.isSpeakingOrRecent(700);
+          // Require stronger voice while TTS is playing so speaker leak doesn't trigger uploads
+          const effectiveThreshold = ttsActive ? Math.max(0.085, threshold * 2.2) : threshold;
+          const speechDetected = rms >= effectiveThreshold;
+
+          // Update ambient noise floor slowly when quiet
+          if (!speechDetected && !ttsActive && rms > 0) {
+            noiseFloor = noiseFloor * 0.92 + rms * 0.08;
+          }
+
+          const scaled = Math.min(1, rms * 5.0);
+          setMicLevel(scaled);
+
+          const now = Date.now();
+
+          if (vadFallbackActive && typeof MediaRecorder !== 'undefined') {
+            if (!vadRecorder || vadRecorder.state === 'inactive') {
+              startRollingRecorder();
+            } else if (vadRecorder.state === 'recording') {
+              if (speechDetected) {
+                consecutiveSpeechTicks += 1;
+                // Require >= 3 consecutive ticks (225ms) to reject clicks, taps, coughs, and bumps
+                if (!vadWindowHasSpeech && consecutiveSpeechTicks >= 3) {
+                  vadWindowHasSpeech = true;
+                  vadSpeechStartedAt = now;
+                  if (!vadInFlightRef.current) {
+                    setInterimTranscript('Hearing voice');
+                  }
+                }
+                if (vadWindowHasSpeech) {
+                  vadLastSpeechAt = now;
+                  if (now - vadSpeechStartedAt >= 3600) {
+                    consecutiveSpeechTicks = 0;
+                    stopRollingRecorder(false);
+                  }
+                }
+              } else {
+                consecutiveSpeechTicks = 0;
+                if (vadWindowHasSpeech) {
+                  const silenceMs = now - vadLastSpeechAt;
+                  const speechDurMs = now - vadSpeechStartedAt;
+                  if ((speechDurMs >= 550 && silenceMs >= 650) || speechDurMs >= 3600) {
+                    stopRollingRecorder(false);
+                  }
+                } else if (now - vadWindowStartedAt >= 2200) {
+                  // Recycle silent rolling buffer cleanly with zero API upload
+                  stopRollingRecorder(true);
+                }
+              }
+            }
+          } else if (
+            !vadFallbackActive &&
+            typeof MediaRecorder !== 'undefined' &&
+            lastSpeechResultAtRef.current === 0
+          ) {
+            // Conservative silent-stall safety net: ONLY auto-switch to Gemini Auto-STT if browser
+            // SpeechRecognition has NEVER delivered a single transcript AND user speaks clearly/loudly for >= 900ms
+            const clearLoudSpeech = rms >= Math.max(0.085, threshold * 2.1) && !ttsActive;
+            if (clearLoudSpeech) {
+              sustainedSpeechMs += 75;
+              if (sustainedSpeechMs >= 900 && stallTriggeredAt === 0) {
+                stallTriggeredAt = now;
+              }
+            } else {
+              sustainedSpeechMs = Math.max(0, sustainedSpeechMs - 50);
+            }
+
+            if (stallTriggeredAt > 0 && now - stallTriggeredAt >= 4000) {
+              stallTriggeredAt = 0;
+              sustainedSpeechMs = 0;
+              setVadFallbackActive(true);
+              setVoiceStatus('Auto-switched to Gemini Auto-STT');
+            }
+          }
+        }, 75);
+
+        watchdogId = window.setInterval(() => {
+          if (cancelled) return;
+          if (audioCtx && audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
+          if (vadFallbackActive && (!vadRecorder || vadRecorder.state !== 'recording')) {
+            startRollingRecorder();
+          }
+        }, 2500);
+      } catch (err) {
+        if (cancelled) return;
+        const name = err instanceof DOMException ? err.name : '';
+        // Only show "Enable Always-On Mic" prompt if permission was explicitly blocked or needs gesture
+        // (and not when SpeechRecognition is already running fine in browsers without hardware mic).
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          awaitingGestureRef.current = true;
+          if (!speechRecRunningRef.current) {
+            setNeedsMicGesture(true);
+            setVoiceStatus('Tap Enable Always-On Mic to start listening');
+          }
+        }
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityOrDevice);
+    navigator.mediaDevices.addEventListener?.('devicechange', handleVisibilityOrDevice);
+    void startMeterAndRollingVad();
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibilityOrDevice);
+      navigator.mediaDevices.removeEventListener?.('devicechange', handleVisibilityOrDevice);
+      pendingUpload = null;
+      stopRollingRecorder(true);
+      if (timerId !== null) window.clearInterval(timerId);
+      if (watchdogId !== null) window.clearInterval(watchdogId);
+      if (meterStream) {
+        meterStream.getTracks().forEach((t) => t.stop());
+        if (sharedMicStreamRef.current === meterStream) {
+          sharedMicStreamRef.current = null;
+        }
+      }
+      if (audioCtx && audioCtx.state !== 'closed') {
+        if (sharedAudioCtxRef.current === audioCtx) {
+          sharedAudioCtxRef.current = null;
+        }
+        audioCtx.close().catch(() => {});
+      }
+      setMicLevel(0);
+    };
+  }, [voiceActive, vadFallbackActive, micRestartNonce]);
+
+  // Hands-free ALWAYS-ON Web SpeechRecognition (stable dependencies -> zero teardown during loop/slider updates)
+  useEffect(() => {
+    if (!voiceActive || vadFallbackActive) {
+      speechRecRunningRef.current = false;
+      return;
+    }
 
     const SpeechCtor =
       (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike }).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike }).webkitSpeechRecognition;
 
     if (!SpeechCtor) {
-      setVoiceSupported(false);
-      setVoiceActive(false);
-      setVoiceStatus('Web Speech mic unsupported in this browser — use buttons or keys 1–3');
+      setVadFallbackActive(true);
+      setVoiceStatus('Always listening (Gemini Auto-STT)');
       return;
     }
 
     let disposed = false;
     let consecutiveErrors = 0;
+    let networkErrors = 0;
+    let rapidEmptyEnds = 0;
+    let lastStartedAt = 0;
+    let gotResultThisSession = false;
     let restartTimer: number | null = null;
-    let lastCmd = '';
-    let lastCmdAt = 0;
+    let watchdogTimer: number | null = null;
 
     const recognition = new SpeechCtor();
-    recognition.continuous = false;
+    recognition.continuous = true;
     recognition.interimResults = true;
+    recognition.maxAlternatives = 3;
     recognition.lang = 'en-US';
+
+    const switchToGeminiVad = (reason: string) => {
+      if (disposed) return;
+      disposed = true;
+      speechRecRunningRef.current = false;
+      if (restartTimer !== null) window.clearTimeout(restartTimer);
+      if (watchdogTimer !== null) window.clearInterval(watchdogTimer);
+      try {
+        recognition.abort();
+      } catch {
+        // Ignore
+      }
+      setVadFallbackActive(true);
+      setVoiceStatus(reason);
+    };
 
     const scheduleRestart = (delayMs: number) => {
       if (restartTimer !== null) window.clearTimeout(restartTimer);
       if (disposed) return;
       restartTimer = window.setTimeout(() => {
-        if (disposed) return;
-        if (webAudioAssist.getIsSpeaking()) {
-          scheduleRestart(350);
-          return;
-        }
+        restartTimer = null;
+        if (disposed || speechRecRunningRef.current) return;
         try {
+          lastStartedAt = Date.now();
+          gotResultThisSession = false;
           recognition.start();
         } catch {
           consecutiveErrors += 1;
-          scheduleRestart(computeBackoffDelay(consecutiveErrors));
+          scheduleRestart(computeBackoffDelay(consecutiveErrors, 160, 2200));
         }
       }, delayMs);
     };
 
-    const unsubTts = webAudioAssist.subscribeSpeaking((speaking) => {
-      if (disposed) return;
-      if (speaking) {
-        if (restartTimer !== null) window.clearTimeout(restartTimer);
-        try {
-          recognition.abort();
-        } catch {
-          // Ignore
+    const pickBestTranscript = (res: SpeechRecognitionResultLike): string => {
+      const altCount = Math.min(res.length ?? 1, 2);
+      const alts: Array<{ transcript: string; confidence?: number }> = [];
+      for (let a = 0; a < altCount; a++) {
+        const entry = res[a];
+        if (entry?.transcript) {
+          alts.push({ transcript: entry.transcript, confidence: entry.confidence });
         }
-      } else {
-        scheduleRestart(320);
       }
-    });
+      return pickBestRecognitionAlternative(alts);
+    };
 
     recognition.onstart = () => {
+      speechRecRunningRef.current = true;
+      speechRecActiveEverRef.current = true;
       consecutiveErrors = 0;
-      setVoiceStatus('Listening: Navigation, Reading, Surroundings, Stop listening');
+      networkErrors = 0;
+      awaitingGestureRef.current = false;
+      setNeedsMicGesture(false);
+      setMicStreamLive(true);
+      setVoiceStatus(
+        isAarivaAwakeRef.current || !requireWakeWordRef.current
+          ? 'Always listening · AARIVA active (say any command)'
+          : 'Always listening · Say "Hey AARIVA" ("stop reading" works anytime)'
+      );
     };
 
     recognition.onresult = (event) => {
-      if (webAudioAssist.getIsSpeaking()) return;
-      let transcript = '';
+      gotResultThisSession = true;
+      rapidEmptyEnds = 0;
+      lastSpeechResultAtRef.current = Date.now();
+
+      let interim = '';
+      let finalText = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
-        transcript += event.results[i][0]?.transcript ?? '';
+        const res = event.results[i];
+        const txt = pickBestTranscript(res);
+        if (res.isFinal) {
+          finalText += ` ${txt}`;
+        } else {
+          interim += ` ${txt}`;
+        }
       }
-      const cleaned = transcript.trim().toLowerCase();
-      const now = Date.now();
-      if (!cleaned || (cleaned === lastCmd && now - lastCmdAt < 1200)) return;
-      const action = parseVoiceCommand(cleaned);
-      if (action) {
-        lastCmd = cleaned;
-        lastCmdAt = now;
-        applyVoiceTranscript(cleaned);
+      const cleanInterim = cleanSttTranscript(interim);
+      const cleanFinal = cleanSttTranscript(finalText);
+
+      if (cleanInterim) {
+        void applyVoiceTranscriptRef.current(cleanInterim, {
+          isFinal: false,
+          allowAiFallback: false,
+          checkEcho: true,
+        });
+      }
+      if (cleanFinal) {
+        void applyVoiceTranscriptRef.current(cleanFinal, {
+          isFinal: true,
+          allowAiFallback: true,
+          checkEcho: true,
+        });
       }
     };
 
     recognition.onerror = (event) => {
       if (disposed) return;
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        setVoiceActive(false);
-        setVoiceStatus('Microphone permission denied — use mode buttons or keys 1–3');
+      speechRecRunningRef.current = false;
+
+      if (
+        event.error === 'service-not-allowed' ||
+        event.error === 'audio-capture' ||
+        event.error === 'language-not-supported'
+      ) {
+        switchToGeminiVad('Always listening (Gemini Auto-STT)');
         return;
       }
+
+      if (event.error === 'not-allowed') {
+        // Inside iframes, Chrome often blocks Web SpeechRecognition while allowing getUserMedia!
+        const hasLiveMic =
+          sharedMicStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live') ?? false;
+        if (hasLiveMic) {
+          switchToGeminiVad('Always listening (Gemini Auto-STT)');
+          return;
+        }
+        awaitingGestureRef.current = true;
+        setNeedsMicGesture(true);
+        setVoiceStatus('Tap Enable Always-On Mic or anywhere to start listening');
+        return;
+      }
+
+      if (event.error === 'network') {
+        networkErrors += 1;
+        if (networkErrors >= 2) {
+          switchToGeminiVad('Always listening (Gemini Auto-STT)');
+          return;
+        }
+        scheduleRestart(450);
+        return;
+      }
+
+      if (event.error === 'no-speech') {
+        consecutiveErrors = 0;
+        scheduleRestart(100);
+        return;
+      }
+
+      if (event.error === 'aborted') {
+        scheduleRestart(140);
+        return;
+      }
+
       consecutiveErrors += 1;
-      const delay = computeBackoffDelay(consecutiveErrors);
-      setVoiceStatus(
-        event.error === 'no-speech'
-          ? 'Listening: Navigation, Reading, Surroundings'
-          : `Voice retrying in ${delay}ms...`
-      );
+      const delay = computeBackoffDelay(consecutiveErrors, 200, 2500);
+      setVoiceStatus(`Reconnecting mic (${event.error})...`);
       scheduleRestart(delay);
     };
 
     recognition.onend = () => {
-      if (!disposed) {
-        scheduleRestart(350);
+      speechRecRunningRef.current = false;
+      if (disposed || awaitingGestureRef.current) return;
+      const runDuration = Date.now() - lastStartedAt;
+      if (!gotResultThisSession && runDuration < 450 && speechRecActiveEverRef.current) {
+        rapidEmptyEnds += 1;
+        if (rapidEmptyEnds >= 4) {
+          switchToGeminiVad('Always listening (Gemini Auto-STT)');
+          return;
+        }
+      } else {
+        rapidEmptyEnds = 0;
+      }
+      scheduleRestart(90);
+    };
+
+    const handleVisibility = () => {
+      if (!disposed && document.visibilityState === 'visible' && !speechRecRunningRef.current && !awaitingGestureRef.current) {
+        scheduleRestart(80);
       }
     };
 
-    scheduleRestart(150);
+    document.addEventListener('visibilitychange', handleVisibility);
+    watchdogTimer = window.setInterval(() => {
+      if (!disposed && !speechRecRunningRef.current && !awaitingGestureRef.current && restartTimer === null) {
+        scheduleRestart(60);
+      }
+    }, 2500);
+
+    scheduleRestart(40);
 
     return () => {
       disposed = true;
-      unsubTts();
+      speechRecRunningRef.current = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
       if (restartTimer !== null) window.clearTimeout(restartTimer);
+      if (watchdogTimer !== null) window.clearInterval(watchdogTimer);
       try {
         recognition.abort();
       } catch {
         // Ignore
       }
     };
-  }, [voiceActive, applyVoiceTranscript]);
+  }, [voiceActive, vadFallbackActive, micRestartNonce]);
+
+  // Synchronously resume AudioContext & unlock blocked mic on the very first user tap/keypress
+  useEffect(() => {
+    const onUserGesture = () => {
+      const ctx = sharedAudioCtxRef.current;
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      if (awaitingGestureRef.current && !userManuallyPausedMicRef.current && voiceActive) {
+        unlockMicrophoneNow();
+      }
+    };
+    window.addEventListener('pointerdown', onUserGesture, { passive: true });
+    window.addEventListener('keydown', onUserGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onUserGesture);
+      window.removeEventListener('keydown', onUserGesture);
+    };
+  }, [voiceActive, unlockMicrophoneNow]);
 
   // Keyboard shortcuts (1 = Navigation, 2 = Reading, 3 = Surroundings) for screen-reader/power users
   useEffect(() => {
@@ -823,12 +1993,20 @@ export function LiveVisionView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Cleanup obstacle test pulse timer
+  // Cleanup timers & prewarmed mic stream on unmount
   useEffect(() => {
     return () => {
       if (autoObstacleTimerRef.current !== null) {
         window.clearTimeout(autoObstacleTimerRef.current);
       }
+      if (autoSleepTimerRef.current !== null) {
+        window.clearTimeout(autoSleepTimerRef.current);
+      }
+      if (prewarmedStreamRef.current) {
+        prewarmedStreamRef.current.getTracks().forEach((t) => t.stop());
+        prewarmedStreamRef.current = null;
+      }
+      visionAbortRef.current?.abort();
       webAudioAssist.stopSpeech();
     };
   }, []);
@@ -836,6 +2014,7 @@ export function LiveVisionView() {
   const handleSelectScene = (id: string) => {
     const next = SIMULATED_SCENES.find((s) => s.id === id);
     if (!next) return;
+    lastAutoVisionRef.current = { text: '', at: 0 };
     setSceneId(next.id);
     setDriftOffset(0);
     setAutoWalk(false);
@@ -1218,7 +2397,7 @@ export function LiveVisionView() {
             role={isDanger ? 'alert' : 'status'}
             aria-live={isDanger ? 'assertive' : 'polite'}
             data-testid="status-readout"
-            className={`rounded-xl border-2 p-5 transition-colors ${
+            className={`rounded-xl border-2 p-4 transition-colors ${
               isDanger
                 ? 'border-white bg-[#DC2626] text-white'
                 : 'border-[#F5C400] bg-[#14171C] text-[#F3F5F8]'
@@ -1231,7 +2410,7 @@ export function LiveVisionView() {
                 </div>
                 <div
                   data-testid="distance-value"
-                  className="font-mono text-4xl font-bold tracking-tight tabular-nums leading-tight mt-0.5"
+                  className="font-mono text-3xl sm:text-4xl font-bold tracking-tight tabular-nums leading-tight mt-0.5"
                 >
                   {distanceMm} <span className="text-lg font-medium opacity-85">mm</span>
                 </div>
@@ -1253,14 +2432,14 @@ export function LiveVisionView() {
             </div>
 
             <div
-              className={`mt-4 border-t pt-3.5 ${
+              className={`mt-3 border-t pt-2.5 ${
                 isDanger ? 'border-white/30' : 'border-[#262B34]'
               }`}
             >
-              <div className="text-xs font-medium opacity-75 mb-1">Spoken output</div>
+              <div className="text-xs font-medium opacity-75 mb-0.5">Spoken output</div>
               <p
                 data-testid="spoken-output"
-                className="text-lg font-semibold leading-snug text-white min-h-[2.75rem]"
+                className="text-base sm:text-lg font-semibold leading-snug text-white min-h-[2.25rem]"
               >
                 {isDanger ? 'Stop, obstacle ahead' : lastSpokenText}
               </p>
@@ -1314,9 +2493,9 @@ export function LiveVisionView() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-[#9BA3B0]">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <label htmlFor="interval-select" className="whitespace-nowrap">
-                  Interval
+                  Speed
                 </label>
                 <select
                   id="interval-select"
@@ -1324,15 +2503,17 @@ export function LiveVisionView() {
                   onChange={(e) => setIntervalMs(Number(e.target.value))}
                   className="rounded-md border border-[#262B34] bg-[#0B0D10] px-2 py-1 font-mono text-xs text-[#F3F5F8]"
                 >
+                  <option value={750}>0.75s</option>
+                  <option value={1000}>1.00s</option>
+                  <option value={1250}>1.25s</option>
                   <option value={1500}>1.50s</option>
-                  <option value={1750}>1.75s</option>
                   <option value={2000}>2.00s</option>
                 </select>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <label htmlFor="model-select" className="whitespace-nowrap">
-                  Primary
+                  Model
                 </label>
                 <select
                   id="model-select"
@@ -1346,29 +2527,42 @@ export function LiveVisionView() {
                 </select>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !audioEnabled;
-                  setAudioEnabled(next);
-                  if (!next) webAudioAssist.stopSpeech();
-                }}
-                aria-pressed={audioEnabled}
-                aria-label={audioEnabled ? 'Mute text to speech audio' : 'Unmute text to speech audio'}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#262B34] px-2.5 py-1 text-xs font-medium text-[#F3F5F8] hover:border-[#373E4B] cursor-pointer"
-              >
-                {audioEnabled ? (
-                  <Volume2 className="h-3.5 w-3.5 text-[#F5C400]" aria-hidden="true" />
-                ) : (
-                  <VolumeX className="h-3.5 w-3.5 text-[#9BA3B0]" aria-hidden="true" />
-                )}
-                <span>{audioEnabled ? 'TTS On' : 'Muted'}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextRate = ttsRate === 1.0 ? 1.22 : ttsRate === 1.22 ? 1.45 : 1.0;
+                    setTtsRate(nextRate);
+                  }}
+                  title="Cycle voice reading speed"
+                  className="rounded-md border border-[#262B34] px-2 py-1 font-mono text-[11px] text-[#CBD5E1] hover:border-[#373E4B] tabular-nums cursor-pointer"
+                >
+                  {ttsRate === 1.0 ? '1.0x' : ttsRate === 1.22 ? '1.2x' : '1.4x'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !audioEnabled;
+                    setAudioEnabled(next);
+                    if (!next) webAudioAssist.stopSpeech();
+                  }}
+                  aria-pressed={audioEnabled}
+                  aria-label={audioEnabled ? 'Mute text to speech audio' : 'Unmute text to speech audio'}
+                  className="inline-flex items-center gap-1 rounded-md border border-[#262B34] px-2 py-1 text-xs font-medium text-[#F3F5F8] hover:border-[#373E4B] cursor-pointer"
+                >
+                  {audioEnabled ? (
+                    <Volume2 className="h-3.5 w-3.5 text-[#F5C400]" aria-hidden="true" />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5 text-[#9BA3B0]" aria-hidden="true" />
+                  )}
+                  <span>{audioEnabled ? 'TTS' : 'Muted'}</span>
+                </button>
+              </div>
             </div>
           </div>
 
           {/* 3 Large High-Contrast TalkBack-Friendly Mode Buttons */}
-          <div role="group" aria-label="Vision operating modes" className="space-y-2.5">
+          <div role="group" aria-label="Vision operating modes" className="space-y-2">
             {VISION_MODES.map((mode) => {
               const selected = activeMode === mode.id;
               return (
@@ -1377,14 +2571,14 @@ export function LiveVisionView() {
                   type="button"
                   onClick={() => handleModeSelect(mode.id)}
                   aria-pressed={selected}
-                  className={`flex w-full min-h-[64px] items-center justify-between rounded-xl border-2 px-5 py-3 text-left transition-all cursor-pointer ${
+                  className={`flex w-full min-h-[54px] items-center justify-between rounded-xl border-2 px-4 py-2.5 text-left transition-all cursor-pointer ${
                     selected
                       ? 'border-[#F5C400] bg-[#F5C400] text-[#0B0D10]'
                       : 'border-[#262B34] bg-[#14171C] text-[#F3F5F8] hover:border-[#F5C400]/60'
                   }`}
                 >
                   <div>
-                    <div className="font-display text-xl font-bold leading-tight">
+                    <div className="font-display text-lg font-bold leading-tight">
                       {mode.label}
                     </div>
                     <div
@@ -1407,41 +2601,115 @@ export function LiveVisionView() {
             })}
           </div>
 
-          {/* Hands-Free Voice Control Button */}
-          <div className="space-y-2">
-            <button
-              type="button"
-              disabled={!voiceSupported}
-              onClick={() => {
-                const next = !voiceActive;
-                setVoiceActive(next);
-                if (!next) setVoiceStatus('Voice paused · Tap to resume');
-                webAudioAssist.speak(
-                  next ? 'Voice listening active' : 'Voice listening paused',
-                  { flush: true, enabled: audioEnabled }
+          {/* AARIVA Always-On Voice Command & Live Speech-to-Text Controller */}
+          <VoiceCommandPanel
+            voiceActive={voiceActive}
+            micStreamLive={micStreamLive}
+            needsMicGesture={needsMicGesture}
+            isAarivaAwake={isAarivaAwake}
+            requireWakeWord={requireWakeWord}
+            vadFallbackActive={vadFallbackActive}
+            voiceStatus={voiceStatus}
+            micLevel={micLevel}
+            interimTranscript={interimTranscript}
+            heardTranscript={heardTranscript}
+            lastCommandFeedback={lastCommandFeedback}
+            transcriptHistory={transcriptHistory}
+            isResolvingIntent={isResolvingIntent}
+            onEnableMicNow={unlockMicrophoneNow}
+            onToggleVoice={() => {
+              const next = !voiceActive;
+              userManuallyPausedMicRef.current = !next;
+              awaitingGestureRef.current = false;
+              setNeedsMicGesture(false);
+              setVoiceActive(next);
+              if (!next) {
+                setMicStreamLive(false);
+                setVoiceStatus('Mic paused · Tap Resume Always-On Mic');
+              } else {
+                unlockMicrophoneNow();
+                setVoiceStatus(
+                  isAarivaAwake || !requireWakeWord
+                    ? 'Always listening · AARIVA active (say any command)'
+                    : 'Always listening · Say "Hey AARIVA" to activate'
                 );
-              }}
-              aria-pressed={voiceActive}
-              className={`flex w-full min-h-[52px] items-center justify-center gap-2.5 rounded-xl border px-4 py-3 text-sm font-semibold transition-colors disabled:opacity-50 cursor-pointer ${
-                voiceActive
-                  ? 'border-[#F5C400] bg-[#1B1F26] text-[#F5C400]'
-                  : 'border-[#262B34] bg-[#14171C] text-[#F3F5F8] hover:border-[#373E4B]'
-              }`}
-            >
-              {voiceActive ? (
-                <>
-                  <Mic className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Pause Voice Listening</span>
-                </>
-              ) : (
-                <>
-                  <MicOff className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Enable Hands-Free Voice</span>
-                </>
-              )}
-            </button>
-            <p className="text-xs text-[#9BA3B0] px-1">{voiceStatus}</p>
-          </div>
+              }
+              webAudioAssist.playConfirmChime(next ? 'ack' : 'stop');
+              webAudioAssist.speak(
+                next ? 'Always on microphone active' : 'Microphone paused',
+                { flush: true, enabled: audioEnabled, rate: ttsRate }
+              );
+            }}
+            onToggleEngine={() => {
+              setVadFallbackActive((prev) => {
+                const next = !prev;
+                setVoiceStatus(
+                  next
+                    ? 'Always listening (Gemini Auto-STT)'
+                    : 'Always listening (Browser STT)'
+                );
+                return next;
+              });
+              if (!voiceActive) {
+                unlockMicrophoneNow();
+              }
+            }}
+            onToggleAwake={() => {
+              const next = !isAarivaAwake;
+              isAarivaAwakeRef.current = next;
+              setIsAarivaAwake(next);
+              if (next) {
+                if (!voiceActive || needsMicGesture) {
+                  unlockMicrophoneNow();
+                }
+                scheduleAutoSleep();
+              } else {
+                clearAutoSleepTimer();
+              }
+              setVoiceStatus(
+                next
+                  ? 'AARIVA active · Say a command (auto-standby 12s)'
+                  : 'Always listening · Say "Hey AARIVA"'
+              );
+              setLastCommandFeedback(next ? 'AARIVA activated (12s)' : 'Standby mode');
+              webAudioAssist.playConfirmChime(next ? 'wake' : 'stop');
+              webAudioAssist.speak(next ? 'Listening' : 'Standing by', {
+                flush: true,
+                enabled: audioEnabled,
+                rate: ttsRate,
+              });
+            }}
+            onToggleRequireWakeWord={() => {
+              const next = !requireWakeWord;
+              requireWakeWordRef.current = next;
+              setRequireWakeWord(next);
+              if (!next) {
+                clearAutoSleepTimer();
+              } else if (isAarivaAwakeRef.current) {
+                scheduleAutoSleep();
+              }
+              setVoiceStatus(
+                next
+                  ? isAarivaAwake
+                    ? 'AARIVA active · Say a command (auto-standby 12s)'
+                    : 'Always listening · Say "Hey AARIVA"'
+                  : 'Always listening · Direct command mode (no wake word needed)'
+              );
+            }}
+            onClearTranscripts={() => {
+              setTranscriptHistory([]);
+              setHeardTranscript('');
+              setInterimTranscript('');
+              setLastCommandFeedback('');
+            }}
+            onSubmitPhrase={(phrase) => {
+              void applyVoiceTranscript(phrase, {
+                isFinal: true,
+                allowAiFallback: true,
+                checkEcho: false,
+              });
+            }}
+          />
         </section>
       </div>
 

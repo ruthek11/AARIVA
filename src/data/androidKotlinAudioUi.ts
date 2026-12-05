@@ -47,12 +47,24 @@ class AssistAudioEngine(context: Context) : TextToSpeech.OnInitListener {
     private val isSpeakingNow = AtomicBoolean(false)
     private val lastDangerAlertMs = AtomicLong(0L)
     private val lastTactileAlertMs = AtomicLong(0L)
+    private val lastSpokenEndedAtMs = AtomicLong(0L)
     private val utteranceCounter = AtomicLong(0L)
+
+    @Volatile
+    private var lastSpokenText: String = ""
 
     @Volatile
     var onSpeakingStateChanged: ((Boolean) -> Unit)? = null
 
     fun isCurrentlySpeaking(): Boolean = isSpeakingNow.get()
+
+    fun getLastSpokenText(): String = lastSpokenText
+
+    fun isSpeakingOrRecent(graceMs: Long = 650L): Boolean {
+        if (isSpeakingNow.get()) return true
+        val endedAt = lastSpokenEndedAtMs.get()
+        return endedAt > 0L && (System.currentTimeMillis() - endedAt) <= graceMs
+    }
 
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) return
@@ -70,17 +82,20 @@ class AssistAudioEngine(context: Context) : TextToSpeech.OnInitListener {
 
             override fun onDone(utteranceId: String?) {
                 isSpeakingNow.set(false)
+                lastSpokenEndedAtMs.set(System.currentTimeMillis())
                 onSpeakingStateChanged?.invoke(false)
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
                 isSpeakingNow.set(false)
+                lastSpokenEndedAtMs.set(System.currentTimeMillis())
                 onSpeakingStateChanged?.invoke(false)
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
                 isSpeakingNow.set(false)
+                lastSpokenEndedAtMs.set(System.currentTimeMillis())
                 onSpeakingStateChanged?.invoke(false)
             }
         })
@@ -97,6 +112,7 @@ class AssistAudioEngine(context: Context) : TextToSpeech.OnInitListener {
             return
         }
 
+        lastSpokenText = cleaned
         val queueMode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         val utteranceId = "OPTIGUIDE_\${utteranceCounter.incrementAndGet()}"
         tts?.speak(cleaned, queueMode, null, utteranceId)
@@ -107,6 +123,16 @@ class AssistAudioEngine(context: Context) : TextToSpeech.OnInitListener {
         val prev = lastTactileAlertMs.get()
         if (now - prev >= TACTILE_COOLDOWN_MS && lastTactileAlertMs.compareAndSet(prev, now)) {
             speak(guidanceText, flush = false)
+        }
+    }
+
+    fun playConfirmTone(isStop: Boolean) {
+        val toneType = if (isStop) ToneGenerator.TONE_PROP_NACK else ToneGenerator.TONE_PROP_ACK
+        try {
+            toneGenerator?.startTone(toneType, 90)
+        } catch (_: RuntimeException) {
+            toneGenerator?.release()
+            toneGenerator = createToneGeneratorSafely()
         }
     }
 
@@ -132,6 +158,7 @@ class AssistAudioEngine(context: Context) : TextToSpeech.OnInitListener {
     fun stopSpeech() {
         tts?.stop()
         isSpeakingNow.set(false)
+        lastSpokenEndedAtMs.set(System.currentTimeMillis())
         onSpeakingStateChanged?.invoke(false)
     }
 
@@ -200,8 +227,8 @@ class AssistAudioEngine(context: Context) : TextToSpeech.OnInitListener {
     name: 'VoiceCommandController.kt',
     folder: 'Audio & Voice',
     language: 'kotlin',
-    summary: 'Main-thread SpeechRecognizer with exponential error backoff, command debouncing, and TTS echo suppression.',
-    fixesCount: 4,
+    summary: 'Always-on SpeechRecognizer with "Hey AARIVA" wake word, live STT, negation-first parser, and barge-in echo filter.',
+    fixesCount: 7,
     content: `package com.example.blindvision.audio
 
 import android.content.Context
@@ -218,28 +245,60 @@ import kotlin.math.min
 import kotlin.math.pow
 
 /**
+ * Typed hands-free voice commands emitted by [VoiceCommandController].
+ */
+sealed interface VoiceCommand {
+    data object WakeAariva : VoiceCommand
+    data object SleepAariva : VoiceCommand
+    data class StopReading(val label: String) : VoiceCommand
+    data class StartMode(
+        val mode: VisionMode,
+        val startLoop: Boolean = true,
+        val scanNow: Boolean = true
+    ) : VoiceCommand
+    data class ToggleLoop(val active: Boolean) : VoiceCommand
+    data class SetAudio(val enabled: Boolean) : VoiceCommand
+    data object RepeatLast : VoiceCommand
+    data object ReadDistance : VoiceCommand
+    data object ReadPath : VoiceCommand
+    data object AnalyzeNow : VoiceCommand
+    data object PauseListening : VoiceCommand
+}
+
+data class WakeWordResult(
+    val detected: Boolean,
+    val remainder: String
+)
+
+/**
  * Lifecycle-safe hands-free voice command controller.
  *
  * Fixes from original MainActivity.kt:
- *  - Adds exponential backoff (450ms -> 8s) on SpeechRecognizer.onError(), stopping the
- *    infinite hot-loop ANR and mic lockup on ERROR_NO_MATCH / ERROR_RECOGNIZER_BUSY.
- *  - Pauses listening automatically while TTS is speaking so the app does not trigger on its own voice.
+ *  - Negation-first parsing so "stop reading" / "pause reading" / "be quiet" always stops speech
+ *    and pauses the live loop instead of matching "reading" and switching into Reading mode.
+ *  - Keeps listening during TTS for barge-in commands ("stop reading", "mute") while filtering
+ *    out the app's own spoken output via word-overlap comparison ([isLikelyTtsEcho]).
+ *  - Exponential backoff (450ms -> 8s) on SpeechRecognizer.onError() to prevent mic hot-loops.
  *  - Debounces duplicate commands across onPartialResults and onResults (1200ms window).
  *  - Always dispatches start/stop/destroy on Android's Main Looper.
  */
 class VoiceCommandController(
     private val context: Context,
-    private val isTtsSpeaking: () -> Boolean,
+    private val isTtsSpeakingOrRecent: () -> Boolean,
+    private val getLastSpokenText: () -> String,
+    private val isWakeWordRequired: () -> Boolean,
+    private val isAarivaAwake: () -> Boolean,
+    private val onWakeTriggered: () -> Unit,
     private val onStatusChanged: (String) -> Unit,
-    private val onModeSelected: (VisionMode) -> Unit,
-    private val onPauseRequested: () -> Unit
+    private val onHeardTranscript: (String) -> Unit,
+    private val onCommand: (VoiceCommand) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var enabled = false
     private var disposed = false
     private var consecutiveErrors = 0
-    private var lastCommandText = ""
+    private var lastCommandKey = ""
     private var lastCommandTimeMs = 0L
 
     private val recognizerIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -247,14 +306,12 @@ class VoiceCommandController(
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
     }
 
     private val restartRunnable = Runnable {
         if (disposed || !enabled) return@Runnable
-        if (isTtsSpeaking()) {
-            scheduleRestart(400L)
-            return@Runnable
-        }
         try {
             recognizer?.startListening(recognizerIntent)
         } catch (_: Exception) {
@@ -277,7 +334,7 @@ class VoiceCommandController(
                     it.setRecognitionListener(listener)
                 }
             }
-            scheduleRestart(200L)
+            scheduleRestart(180L)
         }
     }
 
@@ -294,17 +351,10 @@ class VoiceCommandController(
     }
 
     fun onTtsStateChanged(speaking: Boolean) {
-        mainHandler.post {
-            if (disposed || !enabled) return@post
-            if (speaking) {
-                mainHandler.removeCallbacks(restartRunnable)
-                try {
-                    recognizer?.cancel()
-                } catch (_: Exception) {
-                }
-            } else {
-                scheduleRestart(350L)
-            }
+        // Keep SpeechRecognizer alive during TTS so "stop reading" can barge in immediately.
+        // Self-echo is filtered inside handleTranscript() via isLikelyTtsEcho().
+        if (!speaking && enabled && !disposed) {
+            scheduleRestart(250L)
         }
     }
 
@@ -329,73 +379,105 @@ class VoiceCommandController(
         }
     }
 
-    private fun handleTranscript(raw: String) {
-        if (isTtsSpeaking()) return
-        val spoken = raw.lowercase(Locale.US).trim()
-        if (spoken.isEmpty()) return
+    private fun handleTranscript(raw: String, isFinal: Boolean) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
 
-        val now = System.currentTimeMillis()
-        if (spoken == lastCommandText && now - lastCommandTimeMs < COMMAND_DEBOUNCE_MS) {
+        if (isLikelyTtsEcho(trimmed, getLastSpokenText(), isTtsSpeakingOrRecent())) {
             return
         }
 
-        when {
-            spoken.contains("stop listening") || spoken.contains("pause listening") -> {
-                markHandled(spoken, now)
-                onPauseRequested()
-            }
-            spoken.contains("navigation") || spoken.contains("navigate") -> {
-                markHandled(spoken, now)
-                onModeSelected(VisionMode.NAVIGATION)
-            }
-            spoken.contains("reading") || spoken.contains("read") || spoken.contains("text") -> {
-                markHandled(spoken, now)
-                onModeSelected(VisionMode.READING)
-            }
-            spoken.contains("surround") || spoken.contains("describe") -> {
-                markHandled(spoken, now)
-                onModeSelected(VisionMode.SURROUNDINGS)
-            }
-        }
-    }
+        // Always stream live speech-to-text transcripts (interim + final) to the UI
+        onHeardTranscript(trimmed)
 
-    private fun markHandled(text: String, now: Long) {
-        lastCommandText = text
+        val wake = extractWakeWord(trimmed)
+        if (!isFinal) {
+            // Only allow explicit multi-word urgent interrupts on unstable partial results
+            val partialCmd = evaluateWithWakeWord(
+                raw = trimmed,
+                requireWakeWord = isWakeWordRequired(),
+                isAwake = isAarivaAwake()
+            )
+            if (partialCmd != null && isInterruptCommand(partialCmd) && trimmed.split(" ").size >= 2) {
+                val key = partialCmd.toString()
+                val now = System.currentTimeMillis()
+                if (key != lastCommandKey || now - lastCommandTimeMs >= COMMAND_DEBOUNCE_MS) {
+                    lastCommandKey = key
+                    lastCommandTimeMs = now
+                    onCommand(partialCmd)
+                }
+            }
+            return
+        }
+
+        if (wake.detected && !isAarivaAwake()) {
+            onWakeTriggered()
+        }
+
+        val command = evaluateWithWakeWord(
+            raw = trimmed,
+            requireWakeWord = isWakeWordRequired(),
+            isAwake = isAarivaAwake() || wake.detected
+        ) ?: return
+
+        val key = command.toString()
+        val now = System.currentTimeMillis()
+        if (key == lastCommandKey && now - lastCommandTimeMs < COMMAND_DEBOUNCE_MS) {
+            return
+        }
+
+        lastCommandKey = key
         lastCommandTimeMs = now
+        onCommand(command)
     }
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             consecutiveErrors = 0
-            onStatusChanged("Listening: Navigation, Reading, Surroundings, Stop listening")
+            val label = if (isAarivaAwake() || !isWakeWordRequired()) {
+                "Recording · AARIVA active (say any command)"
+            } else {
+                "Recording · Say \\"Hey AARIVA\\" (\\"stop reading\\" works anytime)"
+            }
+            onStatusChanged(label)
+        }
+
+        private fun pickBestAlternative(matches: List<String>?): String {
+            if (matches.isNullOrEmpty()) return ""
+            val top = matches.take(2)
+            return top.firstOrNull { extractWakeWord(it).detected }
+                ?: top.firstOrNull { parseCommand(it) != null }
+                ?: top.first()
         }
 
         override fun onResults(results: Bundle?) {
             consecutiveErrors = 0
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            handleTranscript(matches?.joinToString(" ").orEmpty())
-            scheduleRestart(350L)
+            handleTranscript(pickBestAlternative(matches), isFinal = true)
+            scheduleRestart(90L)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            handleTranscript(matches?.firstOrNull().orEmpty())
+            handleTranscript(pickBestAlternative(matches), isFinal = false)
         }
 
         override fun onError(error: Int) {
             if (!enabled || disposed) return
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 enabled = false
-                onStatusChanged("Microphone permission required for voice commands")
+                onStatusChanged("Microphone permission required for always-on recording")
+                return
+            }
+            if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                // Keep always-on recording loop tight on silence
+                consecutiveErrors = 0
+                scheduleRestart(140L)
                 return
             }
             consecutiveErrors++
-            val waitMs = computeBackoffMs(consecutiveErrors)
-            if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                onStatusChanged("Listening: Navigation, Reading, Surroundings")
-            } else {
-                onStatusChanged("Voice retrying in \${waitMs}ms...")
-            }
+            val waitMs = computeBackoffMs(consecutiveErrors, baseMs = 300L, maxMs = 4500L)
+            onStatusChanged("Voice reconnecting in \${waitMs}ms...")
             scheduleRestart(waitMs)
         }
 
@@ -407,7 +489,157 @@ class VoiceCommandController(
     }
 
     companion object {
-        private const val COMMAND_DEBOUNCE_MS = 1200L
+        private const val COMMAND_DEBOUNCE_MS = 950L
+
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9\\\\s']")
+        private val WHITESPACE_REGEX = Regex("\\\\s+")
+
+        private val WAKE_GREETING_REGEX = Regex(
+            "\\\\b(?:hey|ok|okay)\\\\s+(?:a{1,2}\\\\s*r{1,2}(?:i|ee|e)v+a+h?|a{1,2}r{1,2}(?:i|ee)b+a+)\\\\b"
+        )
+        private val SLEEP_REGEX = Regex("\\\\b(go to sleep|sleep mode|standby|stand by|sleep now|that's all)\\\\b|^sleep$")
+
+        private val PAUSE_LISTENING_REGEX = Regex("\\\\b(stop|pause|disable|turn off)\\\\s+(listening|voice|mic|microphone)\\\\b")
+        private val STOP_READING_REGEX = Regex(
+            "\\\\b(stop|pause|halt|quit|end|cancel|cease)\\\\s+(reading|talking|speaking|loop|scanning|describing|narrating|now|it|all|please)\\\\b" +
+                "|\\\\b(don't|do not|dont|no more)\\\\s+(read|talk|speak|scan|describe)\\\\b" +
+                "|\\\\b(be quiet|quiet|silence|shut up|shush|hush|hold on|never mind|enough)\\\\b" +
+                "|^\\\\s*(stop|pause|cancel|halt|quiet)\\\\s*$"
+        )
+        private val MUTE_REGEX = Regex("\\\\b(mute|turn off|disable)\\\\s*(audio|voice|sound|speech)?\\\\b")
+        private val UNMUTE_REGEX = Regex("\\\\b(unmute|sound on|audio on|turn on audio|turn on speech|enable audio)\\\\b")
+        private val START_READING_REGEX = Regex("\\\\b(start|resume|begin|continue|switch to|go to|enable|open)\\\\s+(reading|read|text|sign)\\\\b")
+        private val READING_REGEX = Regex("\\\\b(reading|read this|read sign|read text|read aloud|read that|read it|read|text|sign)\\\\b")
+        private val NAVIGATION_REGEX = Regex("\\\\b(navigation|navigate|obstacle|obstacles|walk mode|walking)\\\\b")
+        private val SURROUNDINGS_REGEX = Regex("\\\\b(surroundings|surrounding|around me|room|scene|where am i|look around)\\\\b")
+        private val RESUME_LOOP_REGEX = Regex("\\\\b(start|resume|begin|continue|go|run)(\\\\s+(live|loop|scanning|talking|speaking|again))?\\\\b")
+        private val REPEAT_REGEX = Regex("\\\\b(repeat|say that again|what did you say|say again|pardon)\\\\b")
+        private val DISTANCE_REGEX = Regex("\\\\b(how far|distance|how close|sensor|millimeters|meters|range)\\\\b")
+        private val PATH_REGEX = Regex("\\\\b(yellow path|tactile|am i on the path|check path|path status|sidewalk strip)\\\\b")
+        private val SCAN_NOW_REGEX = Regex("\\\\b(scan now|check now|analyze|describe|what is ahead|what's ahead|what do you see)\\\\b")
+
+        fun normalizeSpeech(raw: String): String {
+            return raw.lowercase(Locale.US)
+                .replace("’", "'")
+                .replace(NON_ALNUM_REGEX, " ")
+                .replace(WHITESPACE_REGEX, " ")
+                .trim()
+        }
+
+        fun extractWakeWord(raw: String): WakeWordResult {
+            val text = normalizeSpeech(raw)
+            if (text.isEmpty()) return WakeWordResult(false, "")
+            val match = WAKE_GREETING_REGEX.find(text)
+            if (match != null) {
+                val remainder = (text.substring(0, match.range.first) + " " + text.substring(match.range.last + 1))
+                    .replace(WHITESPACE_REGEX, " ")
+                    .trim()
+                return WakeWordResult(true, remainder)
+            }
+            return WakeWordResult(false, text)
+        }
+
+        fun evaluateWithWakeWord(
+            raw: String,
+            requireWakeWord: Boolean,
+            isAwake: Boolean
+        ): VoiceCommand? {
+            val wake = extractWakeWord(raw)
+            if (wake.detected) {
+                return if (wake.remainder.isEmpty()) {
+                    VoiceCommand.WakeAariva
+                } else {
+                    parseCommand(wake.remainder) ?: VoiceCommand.WakeAariva
+                }
+            }
+            val direct = parseCommand(raw)
+            if (direct != null && isInterruptCommand(direct)) return direct
+            return if (!requireWakeWord || isAwake) direct else null
+        }
+
+        fun isInterruptCommand(command: VoiceCommand): Boolean {
+            return command is VoiceCommand.StopReading ||
+                command is VoiceCommand.PauseListening ||
+                (command is VoiceCommand.SetAudio && !command.enabled)
+        }
+
+        /**
+         * Negation-first command parser with automatic "Hey AARIVA" prefix stripping.
+         * "stop reading" is checked BEFORE "reading" so speech always interrupts reliably.
+         */
+        fun parseCommand(raw: String): VoiceCommand? {
+            val wake = extractWakeWord(raw)
+            val text = if (wake.detected) wake.remainder else normalizeSpeech(raw)
+            if (wake.detected && text.isEmpty()) return VoiceCommand.WakeAariva
+            if (text.isEmpty()) return null
+
+            if (SLEEP_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.SleepAariva
+            }
+            if (PAUSE_LISTENING_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.PauseListening
+            }
+            if (STOP_READING_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.StopReading("Stopped reading & paused loop")
+            }
+            if (UNMUTE_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.SetAudio(enabled = true)
+            }
+            if (text == "mute" || (text.contains("mute") && !text.contains("unmute")) ||
+                (text.contains("turn off") && (text.contains("audio") || text.contains("sound") || text.contains("speech")))
+            ) {
+                return VoiceCommand.SetAudio(enabled = false)
+            }
+            if (REPEAT_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.RepeatLast
+            }
+            if (DISTANCE_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.ReadDistance
+            }
+            if (PATH_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.ReadPath
+            }
+            if (START_READING_REGEX.containsMatchIn(text) || READING_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.StartMode(VisionMode.READING, startLoop = true, scanNow = true)
+            }
+            if (NAVIGATION_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.StartMode(VisionMode.NAVIGATION, startLoop = true, scanNow = true)
+            }
+            if (SURROUNDINGS_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.StartMode(VisionMode.SURROUNDINGS, startLoop = true, scanNow = true)
+            }
+            if (SCAN_NOW_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.AnalyzeNow
+            }
+            if (RESUME_LOOP_REGEX.containsMatchIn(text)) {
+                return VoiceCommand.ToggleLoop(active = true)
+            }
+            if (MUTE_REGEX.matches(text)) {
+                return VoiceCommand.SetAudio(enabled = false)
+            }
+            return null
+        }
+
+        /**
+         * Filters out microphone transcripts that match the app's own active/recent TTS output,
+         * while NEVER blocking barge-in stop/mute commands so a blind user can interrupt speech.
+         */
+        fun isLikelyTtsEcho(raw: String, lastSpoken: String, isActiveOrRecent: Boolean): Boolean {
+            if (!isActiveOrRecent) return false
+            val parsed = parseCommand(raw)
+            if (parsed != null && isInterruptCommand(parsed)) return false
+
+            val heard = normalizeSpeech(raw)
+            val spoken = normalizeSpeech(lastSpoken)
+            if (heard.isEmpty() || spoken.isEmpty()) return false
+            if (spoken.contains(heard) && heard.length >= 4) return true
+
+            val heardTokens = heard.split(" ").filter { it.length >= 3 }
+            if (heardTokens.isEmpty()) return false
+            val spokenSet = spoken.split(" ").toSet()
+            val overlap = heardTokens.count { it in spokenSet }
+            return overlap.toFloat() / heardTokens.size >= 0.6f
+        }
 
         fun computeBackoffMs(errors: Int, baseMs: Long = 450L, maxMs: Long = 8000L): Long {
             if (errors <= 1) return baseMs
@@ -480,6 +712,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.blindvision.audio.AssistAudioEngine
+import com.example.blindvision.audio.VoiceCommand
 import com.example.blindvision.audio.VoiceCommandController
 import com.example.blindvision.model.GeminiOutcome
 import com.example.blindvision.model.StreamState
@@ -492,10 +725,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 private const val DANGER_THRESHOLD_MM = 800
-private const val SAMPLE_INTERVAL_MS = 1750L
+private const val SAMPLE_INTERVAL_MS = 1000L
+private const val DUPLICATE_SPEECH_MS = 6000L
 
 @Composable
 fun BlindAssistScreen(
@@ -513,15 +748,25 @@ fun BlindAssistScreen(
 
     var simulateStream by remember { mutableStateOf(true) }
     var activeMode by remember { mutableStateOf(VisionMode.NAVIGATION) }
+    var isLoopRunning by remember { mutableStateOf(true) }
+    var isAudioMuted by remember { mutableStateOf(false) }
     var isVoiceEnabled by remember { mutableStateOf(true) }
+    var isAarivaAwake by remember { mutableStateOf(false) }
+    var requireWakeWord by remember { mutableStateOf(true) }
+    var scanNonce by remember { mutableIntStateOf(0) }
     var streamState by remember { mutableStateOf(StreamState.SIMULATED) }
     var distanceMm by remember { mutableIntStateOf(1650) }
     var tactileText by remember { mutableStateOf("Scanning path...") }
-    var spokenText by remember { mutableStateOf("Live zero-capture loop ready.") }
-    var voiceStatus by remember { mutableStateOf("Initializing voice commands...") }
+    var spokenText by remember { mutableStateOf("Say Hey AARIVA start reading.") }
+    var voiceStatus by remember { mutableStateOf("Recording · Say \\"Hey AARIVA\\"") }
+    var heardTranscript by remember { mutableStateOf("") }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     val latestFrameRef = remember { AtomicReference<Bitmap?>(null) }
+    val voiceControllerRef = remember { AtomicReference<VoiceCommandController?>(null) }
+    val speechEpoch = remember { AtomicLong(0L) }
+    val lastSpokenVisionText = remember { AtomicReference("") }
+    val lastSpokenVisionMs = remember { AtomicLong(0L) }
 
     var hasAudioPermission by remember {
         mutableStateOf(
@@ -545,26 +790,116 @@ fun BlindAssistScreen(
         }
     }
 
-    // Lifecycle-safe SpeechRecognizer with backoff & TTS echo suppression
+    fun handleVoiceCommand(command: VoiceCommand) {
+        when (command) {
+            VoiceCommand.WakeAariva -> {
+                isAarivaAwake = true
+                audioEngine.playConfirmTone(isStop = false)
+                if (!isAudioMuted) audioEngine.speak("Listening", flush = true)
+                voiceStatus = "AARIVA active · Say a command"
+            }
+            VoiceCommand.SleepAariva, VoiceCommand.PauseListening -> {
+                // Keep mic always listening in wake-word standby without speaking wake phrase aloud
+                isAarivaAwake = false
+                audioEngine.playConfirmTone(isStop = true)
+                if (!isAudioMuted) audioEngine.speak("Standing by", flush = true)
+                voiceStatus = "Standby · Say \\"Hey AARIVA\\""
+            }
+            is VoiceCommand.StopReading -> {
+                // Bump speech epoch so any in-flight Gemini HTTP response is discarded silently
+                speechEpoch.incrementAndGet()
+                isLoopRunning = false
+                audioEngine.stopSpeech()
+                audioEngine.playConfirmTone(isStop = true)
+                spokenText = "Reading paused. Say Hey AARIVA start reading."
+                voiceStatus = command.label
+            }
+            is VoiceCommand.StartMode -> {
+                lastSpokenVisionText.set("")
+                activeMode = command.mode
+                if (isAudioMuted) isAudioMuted = false
+                if (command.startLoop) isLoopRunning = true
+                if (command.scanNow) scanNonce++
+                audioEngine.playConfirmTone(isStop = false)
+                audioEngine.speak("Started \${command.mode.label} mode", flush = true)
+                voiceStatus = "Switched to \${command.mode.label} mode"
+            }
+            is VoiceCommand.ToggleLoop -> {
+                if (command.active) {
+                    lastSpokenVisionText.set("")
+                    isLoopRunning = true
+                    scanNonce++
+                    audioEngine.playConfirmTone(isStop = false)
+                    if (!isAudioMuted) audioEngine.speak("Live loop resumed", flush = true)
+                    voiceStatus = "Live loop active"
+                } else {
+                    speechEpoch.incrementAndGet()
+                    isLoopRunning = false
+                    audioEngine.stopSpeech()
+                    audioEngine.playConfirmTone(isStop = true)
+                    voiceStatus = "Live loop paused"
+                }
+            }
+            is VoiceCommand.SetAudio -> {
+                isAudioMuted = !command.enabled
+                if (isAudioMuted) {
+                    speechEpoch.incrementAndGet()
+                    audioEngine.stopSpeech()
+                    audioEngine.playConfirmTone(isStop = true)
+                    voiceStatus = "Speech muted"
+                } else {
+                    audioEngine.playConfirmTone(isStop = false)
+                    audioEngine.speak("Audio enabled", flush = true)
+                    voiceStatus = "Speech unmuted"
+                }
+            }
+            VoiceCommand.RepeatLast -> {
+                val last = audioEngine.getLastSpokenText().ifBlank { spokenText }
+                spokenText = last
+                if (!isAudioMuted) audioEngine.speak(last, flush = true)
+                voiceStatus = "Repeated last announcement"
+            }
+            VoiceCommand.ReadDistance -> {
+                val msg = if (distanceMm < DANGER_THRESHOLD_MM) {
+                    "Stop, obstacle at \${distanceMm} millimeters"
+                } else {
+                    "Nearest obstacle is \${distanceMm} millimeters ahead"
+                }
+                spokenText = msg
+                if (!isAudioMuted) audioEngine.speak(msg, flush = true)
+                voiceStatus = "Read sensor distance"
+            }
+            VoiceCommand.ReadPath -> {
+                spokenText = tactileText
+                if (!isAudioMuted) audioEngine.speak(tactileText, flush = true)
+                voiceStatus = "Read tactile path guidance"
+            }
+            VoiceCommand.AnalyzeNow -> {
+                lastSpokenVisionText.set("")
+                scanNonce++
+                audioEngine.playConfirmTone(isStop = false)
+                voiceStatus = "Scanning frame now"
+            }
+        }
+    }
+
+    // Lifecycle-safe always-on SpeechRecognizer with "Hey AARIVA" wake word & barge-in echo filter
     DisposableEffect(hasAudioPermission) {
         if (!hasAudioPermission) {
             return@DisposableEffect onDispose { }
         }
         val controller = VoiceCommandController(
             context = context,
-            isTtsSpeaking = { audioEngine.isCurrentlySpeaking() },
+            isTtsSpeakingOrRecent = { audioEngine.isSpeakingOrRecent() },
+            getLastSpokenText = { audioEngine.getLastSpokenText() },
+            isWakeWordRequired = { requireWakeWord },
+            isAarivaAwake = { isAarivaAwake },
+            onWakeTriggered = { isAarivaAwake = true },
             onStatusChanged = { voiceStatus = it },
-            onModeSelected = { newMode ->
-                if (newMode != activeMode) {
-                    activeMode = newMode
-                    audioEngine.speak("\${newMode.label} mode", flush = true)
-                }
-            },
-            onPauseRequested = {
-                isVoiceEnabled = false
-                audioEngine.speak("Voice listening paused", flush = true)
-            }
+            onHeardTranscript = { heardTranscript = it },
+            onCommand = { cmd -> handleVoiceCommand(cmd) }
         )
+        voiceControllerRef.set(controller)
         audioEngine.onSpeakingStateChanged = { speaking ->
             controller.onTtsStateChanged(speaking)
         }
@@ -572,8 +907,15 @@ fun BlindAssistScreen(
 
         onDispose {
             audioEngine.onSpeakingStateChanged = null
+            voiceControllerRef.set(null)
             controller.destroy()
         }
+    }
+
+    LaunchedEffect(isVoiceEnabled, hasAudioPermission) {
+        if (!hasAudioPermission) return@LaunchedEffect
+        val controller = voiceControllerRef.get() ?: return@LaunchedEffect
+        if (isVoiceEnabled) controller.start() else controller.pause()
     }
 
     // 1. Live MJPEG or simulated camera frame producer
@@ -623,33 +965,57 @@ fun BlindAssistScreen(
         }
     }
 
-    // 3. Automatic 1.75s Zero-Capture Loop (on-device yellow tactile check + Gemini Flash-Lite)
-    LaunchedEffect(activeMode, simulateStream, activeHost) {
+    // 3. Fast 1.0s Chained Zero-Capture Loop (gated by isLoopRunning, speechEpoch & duplicate check)
+    LaunchedEffect(activeMode, simulateStream, activeHost, isLoopRunning, scanNonce) {
+        val runSingleShot = !isLoopRunning && scanNonce > 0
+        if (!isLoopRunning && !runSingleShot) return@LaunchedEffect
+
         while (isActive) {
+            val tickStart = System.currentTimeMillis()
+            val epochSnapshot = speechEpoch.get()
             val frame = latestFrameRef.get()
             if (frame != null && !frame.isRecycled) {
                 val tactile = withContext(Dispatchers.Default) {
                     tactileAnalyzer.analyzeBitmap(frame)
                 }
                 tactileText = tactile.guidance.spokenText
-                if (tactile.guidance != TactileGuidance.NONE) {
+                if (tactile.guidance != TactileGuidance.NONE && !isAudioMuted && epochSnapshot == speechEpoch.get()) {
                     audioEngine.speakTactileIfReady(tactile.guidance.spokenText)
                 }
 
                 when (val outcome = geminiClient.analyzeFrame(frame, activeMode, distanceMm)) {
                     is GeminiOutcome.Success -> {
-                        spokenText = outcome.text
-                        audioEngine.speak(outcome.text, flush = false)
+                        // Drop late response if user said "stop reading" while request was in flight
+                        if (epochSnapshot == speechEpoch.get()) {
+                            spokenText = outcome.text
+                            val now = System.currentTimeMillis()
+                            val prev = lastSpokenVisionText.get()
+                            val isDup = !runSingleShot &&
+                                prev.equals(outcome.text, ignoreCase = true) &&
+                                (now - lastSpokenVisionMs.get()) < DUPLICATE_SPEECH_MS
+                            if (!isAudioMuted && !isDup) {
+                                lastSpokenVisionText.set(outcome.text)
+                                lastSpokenVisionMs.set(now)
+                                audioEngine.speak(
+                                    outcome.text,
+                                    flush = activeMode == VisionMode.READING || runSingleShot
+                                )
+                            }
+                        }
                     }
                     is GeminiOutcome.Failure -> {
-                        spokenText = outcome.userMessage
+                        if (epochSnapshot == speechEpoch.get()) {
+                            spokenText = outcome.userMessage
+                        }
                         if (outcome.isKeyError) {
                             delay(8000L) // Avoid hammering invalid key
                         }
                     }
                 }
             }
-            delay(SAMPLE_INTERVAL_MS)
+            if (runSingleShot || !isLoopRunning) break
+            val elapsed = System.currentTimeMillis() - tickStart
+            delay((SAMPLE_INTERVAL_MS - elapsed).coerceAtLeast(150L))
         }
     }
 
@@ -788,9 +1154,21 @@ fun BlindAssistScreen(
         }
 
         Text(
-            text = "\${streamState.label} · $voiceStatus",
+            text = buildString {
+                append(streamState.label)
+                append(" · ")
+                append(if (isLoopRunning) "Loop running" else "Loop paused")
+                append(" · ")
+                append(voiceStatus)
+                if (heardTranscript.isNotBlank()) {
+                    append(" · Heard: \\"")
+                    append(heardTranscript)
+                    append("\\"")
+                }
+            },
             color = Color(0xFF9BA3B0),
-            fontSize = 13.sp
+            fontSize = 13.sp,
+            maxLines = 2
         )
 
         // Large TalkBack-friendly mode selection buttons
@@ -799,6 +1177,8 @@ fun BlindAssistScreen(
             Button(
                 onClick = {
                     activeMode = mode
+                    isLoopRunning = true
+                    scanNonce++
                     audioEngine.speak("\${mode.label} mode selected", flush = true)
                 },
                 colors = ButtonDefaults.buttonColors(
@@ -830,36 +1210,72 @@ fun BlindAssistScreen(
             }
         }
 
-        Button(
-            onClick = {
-                isVoiceEnabled = !isVoiceEnabled
-                audioEngine.speak(
-                    if (isVoiceEnabled) "Voice listening active" else "Voice listening paused",
-                    flush = true
-                )
-            },
-            colors = ButtonDefaults.buttonColors(
-                containerColor = surface,
-                contentColor = Color.White
-            ),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp)
-                .border(1.dp, tactileYellow, RoundedCornerShape(14.dp))
-                .semantics {
-                    contentDescription = if (isVoiceEnabled) {
-                        "Voice listening active. Double tap to pause."
-                    } else {
-                        "Voice listening paused. Double tap to resume."
-                    }
-                }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = if (isVoiceEnabled) "Pause Voice Listening" else "Resume Voice Listening",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Button(
+                onClick = {
+                    if (isLoopRunning) {
+                        handleVoiceCommand(VoiceCommand.StopReading("Loop paused"))
+                    } else {
+                        handleVoiceCommand(VoiceCommand.ToggleLoop(active = true))
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isLoopRunning) Color(0xFF2B1B1B) else tactileYellow,
+                    contentColor = if (isLoopRunning) Color.White else Color.Black
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(60.dp)
+                    .border(
+                        1.dp,
+                        if (isLoopRunning) dangerRed else tactileYellow,
+                        RoundedCornerShape(14.dp)
+                    )
+            ) {
+                Text(
+                    text = if (isLoopRunning) "Stop Reading" else "Start Reading",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Button(
+                onClick = {
+                    isVoiceEnabled = !isVoiceEnabled
+                    if (!isAudioMuted) {
+                        audioEngine.speak(
+                            if (isVoiceEnabled) "Voice listening active" else "Voice listening paused",
+                            flush = true
+                        )
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = surface,
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(60.dp)
+                    .border(1.dp, tactileYellow, RoundedCornerShape(14.dp))
+                    .semantics {
+                        contentDescription = if (isVoiceEnabled) {
+                            "Voice listening active. Double tap to pause."
+                        } else {
+                            "Voice listening paused. Double tap to resume."
+                        }
+                    }
+            ) {
+                Text(
+                    text = if (isVoiceEnabled) "Pause Mic" else "Resume Mic",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }
@@ -910,13 +1326,17 @@ fun OptiGuideTheme(content: @Composable () -> Unit) {
     fixesCount: 1,
     content: `package com.example.blindvision
 
+import com.example.blindvision.audio.VoiceCommand
 import com.example.blindvision.audio.VoiceCommandController
 import com.example.blindvision.model.TactileGuidance
+import com.example.blindvision.model.VisionMode
 import com.example.blindvision.network.Esp32Client
 import com.example.blindvision.network.GeminiVisionClient
 import com.example.blindvision.vision.TactilePathAnalyzer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TactilePathAnalyzerTest {
@@ -970,9 +1390,68 @@ class TactilePathAnalyzerTest {
     }
 
     @Test
-    fun wordLimitCapsGeminiOutputAtFifteenWords() {
-        val input = (1..20).joinToString(" ") { "word$it" }
+    fun stopReadingBeatsReadingKeyword() {
+        val stopPhrases = listOf("stop reading", "pause reading", "don't read", "be quiet", "stop talking", "stop")
+        for (phrase in stopPhrases) {
+            val cmd = VoiceCommandController.parseCommand(phrase)
+            assertTrue("Expected StopReading for '$phrase', got $cmd", cmd is VoiceCommand.StopReading)
+        }
+    }
+
+    @Test
+    fun startReadingAndQueryCommandsParseCleanly() {
+        assertEquals(
+            VoiceCommand.StartMode(VisionMode.READING, startLoop = true, scanNow = true),
+            VoiceCommandController.parseCommand("start reading")
+        )
+        assertEquals(
+            VoiceCommand.StartMode(VisionMode.NAVIGATION, startLoop = true, scanNow = true),
+            VoiceCommandController.parseCommand("switch to navigation")
+        )
+        assertEquals(VoiceCommand.ReadDistance, VoiceCommandController.parseCommand("how far is the obstacle"))
+        assertEquals(VoiceCommand.SetAudio(enabled = false), VoiceCommandController.parseCommand("mute audio"))
+    }
+
+    @Test
+    fun echoFilterSuppressesOwnSpeechButAllowsBargeInStop() {
+        val spoken = "Pharmacy open eight am to nine pm, exit platform two."
+        assertTrue(VoiceCommandController.isLikelyTtsEcho("pharmacy open eight am", spoken, true))
+        assertFalse(VoiceCommandController.isLikelyTtsEcho("stop reading", spoken, true))
+        assertFalse(VoiceCommandController.isLikelyTtsEcho("pharmacy open eight am", spoken, false))
+    }
+
+    @Test
+    fun heyAarivaWakeWordActivatesAndParsesCompoundCommand() {
+        assertTrue(VoiceCommandController.extractWakeWord("Hey AARIVA").detected)
+        assertTrue(VoiceCommandController.extractWakeWord("hey ariva").detected)
+        assertTrue(VoiceCommandController.extractWakeWord("hey arriva").detected)
+        assertFalse(VoiceCommandController.extractWakeWord("AARIVA").detected)
+        assertFalse(VoiceCommandController.extractWakeWord("hey are you there").detected)
+        assertFalse(VoiceCommandController.extractWakeWord("hey a river").detected)
+        assertFalse(VoiceCommandController.extractWakeWord("hey arena").detected)
+        assertEquals(
+            VoiceCommand.WakeAariva,
+            VoiceCommandController.evaluateWithWakeWord("Hey AARIVA", requireWakeWord = true, isAwake = false)
+        )
+        assertEquals(
+            VoiceCommand.StartMode(VisionMode.READING, startLoop = true, scanNow = true),
+            VoiceCommandController.evaluateWithWakeWord("Hey Ariva start reading", requireWakeWord = true, isAwake = false)
+        )
+        // Standby ignores non-urgent command without wake word, but allows urgent stop reading barge-in
+        assertNull(
+            VoiceCommandController.evaluateWithWakeWord("start reading", requireWakeWord = true, isAwake = false)
+        )
+        assertTrue(
+            VoiceCommandController.evaluateWithWakeWord("stop reading", requireWakeWord = true, isAwake = false)
+                is VoiceCommand.StopReading
+        )
+    }
+
+    @Test
+    fun wordLimitAllowsSixtyWordsForReadingAndFifteenForNav() {
+        val input = (1..75).joinToString(" ") { "word$it" }
         assertEquals(15, GeminiVisionClient.enforceWordLimit(input, 15).split(" ").size)
+        assertEquals(60, GeminiVisionClient.enforceWordLimit(input, 60).split(" ").size)
     }
 }
 `,

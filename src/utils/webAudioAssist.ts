@@ -1,11 +1,15 @@
 /**
  * Browser-safe audio, alarm tone, vibration, and SpeechSynthesis engine.
  * Mirrors Android AssistAudioEngine.kt by reusing a single AudioContext (zero resource leaks)
- * and exposing speaking state so voice recognition suppresses self-echo.
+ * and tracking the latest spoken utterance so VoiceCommandController can filter self-echo
+ * WITHOUT cutting off the microphone during "stop reading" barge-in commands.
  */
 class WebAudioAssist {
   private audioCtx: AudioContext | null = null;
   private isSpeaking = false;
+  private lastSpokenText = '';
+  private lastSpokenEndedAt = 0;
+  private recentSpoken: Array<{ text: string; at: number }> = [];
   private listeners = new Set<(speaking: boolean) => void>();
 
   subscribeSpeaking(cb: (speaking: boolean) => void): () => void {
@@ -19,7 +23,25 @@ class WebAudioAssist {
     return this.isSpeaking;
   }
 
+  isSpeakingOrRecent(graceMs = 950): boolean {
+    if (this.isSpeaking) return true;
+    return this.lastSpokenEndedAt > 0 && Date.now() - this.lastSpokenEndedAt <= graceMs;
+  }
+
+  getLastSpokenText(): string {
+    return this.lastSpokenText;
+  }
+
+  getRecentSpokenTexts(windowMs = 6000): string[] {
+    const cutoff = Date.now() - windowMs;
+    this.recentSpoken = this.recentSpoken.filter((entry) => entry.at >= cutoff);
+    return this.recentSpoken.map((entry) => entry.text);
+  }
+
   private setSpeaking(val: boolean): void {
+    if (!val && this.isSpeaking) {
+      this.lastSpokenEndedAt = Date.now();
+    }
     if (this.isSpeaking === val) return;
     this.isSpeaking = val;
     this.listeners.forEach((cb) => cb(val));
@@ -71,6 +93,54 @@ class WebAudioAssist {
     }
   }
 
+  playConfirmChime(kind: 'ack' | 'stop' | 'wake' = 'ack'): void {
+    const ctx = this.getAudioContext();
+    if (!ctx) return;
+    try {
+      const now = ctx.currentTime;
+      if (kind === 'wake') {
+        const notes = [
+          { start: 0, dur: 0.085, freq: 587.33 },
+          { start: 0.095, dur: 0.13, freq: 880 },
+        ];
+        for (const n of notes) {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(n.freq, now + n.start);
+          gain.gain.setValueAtTime(0.001, now + n.start);
+          gain.gain.exponentialRampToValueAtTime(0.06, now + n.start + 0.012);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + n.start + n.dur);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + n.start);
+          osc.stop(now + n.start + n.dur + 0.01);
+        }
+        return;
+      }
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      if (kind === 'stop') {
+        osc.frequency.setValueAtTime(520, now);
+        osc.frequency.exponentialRampToValueAtTime(310, now + 0.11);
+      } else {
+        osc.frequency.setValueAtTime(560, now);
+        osc.frequency.exponentialRampToValueAtTime(760, now + 0.09);
+      }
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.05, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.13);
+    } catch {
+      // Ignore autoplay blocks
+    }
+  }
+
   vibrateDanger(): void {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       try {
@@ -82,8 +152,9 @@ class WebAudioAssist {
   }
 
   speak(text: string, options: { flush?: boolean; enabled?: boolean; rate?: number } = {}): void {
-    const { flush = false, enabled = true, rate = 1.1 } = options;
-    if (!enabled || !text.trim()) return;
+    const { flush = false, enabled = true, rate = 1.22 } = options;
+    const cleaned = text.trim();
+    if (!enabled || !cleaned) return;
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
 
     try {
@@ -91,12 +162,18 @@ class WebAudioAssist {
       if (flush) {
         synth.cancel();
       }
-      const utterance = new SpeechSynthesisUtterance(text.trim());
+      this.lastSpokenText = cleaned;
+      this.recentSpoken.push({ text: cleaned, at: Date.now() });
+      if (this.recentSpoken.length > 8) this.recentSpoken.shift();
+      const utterance = new SpeechSynthesisUtterance(cleaned);
       utterance.lang = 'en-US';
       utterance.rate = rate;
       utterance.pitch = 1.0;
       utterance.onstart = () => this.setSpeaking(true);
-      utterance.onend = () => this.setSpeaking(false);
+      utterance.onend = () => {
+        this.recentSpoken.push({ text: cleaned, at: Date.now() });
+        this.setSpeaking(false);
+      };
       utterance.onerror = () => this.setSpeaking(false);
       synth.speak(utterance);
     } catch {

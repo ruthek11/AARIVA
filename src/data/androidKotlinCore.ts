@@ -96,11 +96,11 @@ enum class VisionMode(val label: String, val modePrompt: String) {
     ),
     READING(
         label = "Reading",
-        modePrompt = "Read all visible signs, labels, screens, or printed text clearly and accurately."
+        modePrompt = "Read EVERY visible word, sign, label, printed line, number, time, and price verbatim from top to bottom. Zero filler."
     ),
     SURROUNDINGS(
         label = "Surroundings",
-        modePrompt = "Briefly describe the room, street, objects, or people around the user."
+        modePrompt = "Briefly describe the room, street, objects, or people around the user in under 15 words."
     )
 }
 
@@ -570,7 +570,8 @@ class GeminiVisionClient(
             return@withContext GeminiOutcome.Failure("Skipped recycled camera frame.")
         }
 
-        val jpegBase64 = encodeResizedJpeg(bitmap)
+        val isReading = mode == VisionMode.READING
+        val jpegBase64 = encodeResizedJpeg(bitmap, highResOcr = isReading)
         val payloadJson = buildRequestPayload(jpegBase64, mode, distanceMm)
         val startedAt = System.currentTimeMillis()
         val now = System.currentTimeMillis()
@@ -597,9 +598,12 @@ class GeminiVisionClient(
                     when {
                         response.isSuccessful -> {
                             val parsed = extractText(bodyStr)
-                            val concise = enforceWordLimit(parsed, 15)
+                            val wordCap = if (isReading) 60 else 15
+                            val concise = enforceWordLimit(parsed, wordCap)
                             return@withContext GeminiOutcome.Success(
-                                text = concise.ifBlank { "No clear hazard detected." },
+                                text = concise.ifBlank {
+                                    if (isReading) "No text visible." else "No clear hazard detected."
+                                },
                                 modelUsed = model,
                                 latencyMs = System.currentTimeMillis() - startedAt
                             )
@@ -643,8 +647,9 @@ class GeminiVisionClient(
         http.connectionPool.evictAll()
     }
 
-    private fun encodeResizedJpeg(source: Bitmap): String {
-        val targetWidth = 480
+    private fun encodeResizedJpeg(source: Bitmap, highResOcr: Boolean): String {
+        val targetWidth = if (highResOcr) 960 else 480
+        val jpegQuality = if (highResOcr) 86 else 62
         val scaled = if (source.width > targetWidth) {
             val ratio = targetWidth.toFloat() / source.width.toFloat()
             val targetHeight = (source.height * ratio).toInt().coerceAtLeast(1)
@@ -653,8 +658,8 @@ class GeminiVisionClient(
             source
         }
 
-        val out = ByteArrayOutputStream(24 * 1024)
-        scaled.compress(Bitmap.CompressFormat.JPEG, 76, out)
+        val out = ByteArrayOutputStream(if (highResOcr) 64 * 1024 else 20 * 1024)
+        scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
         if (scaled !== source) {
             scaled.recycle()
         }
@@ -662,14 +667,20 @@ class GeminiVisionClient(
     }
 
     private fun buildRequestPayload(base64Jpeg: String, mode: VisionMode, distanceMm: Int): String {
-        val prompt = "Mode: \${mode.label}. \${mode.modePrompt} Distance ahead: $distanceMm mm."
+        val isReading = mode == VisionMode.READING
+        val prompt = if (isReading) {
+            "Mode: Reading. \${mode.modePrompt}"
+        } else {
+            "Mode: \${mode.label}. \${mode.modePrompt} Distance ahead: $distanceMm mm."
+        }
+        val systemText = if (isReading) SYSTEM_INSTRUCTION_READING else SYSTEM_INSTRUCTION
 
         val root = JSONObject().apply {
             put(
                 "system_instruction",
                 JSONObject().put(
                     "parts",
-                    JSONArray().put(JSONObject().put("text", SYSTEM_INSTRUCTION))
+                    JSONArray().put(JSONObject().put("text", systemText))
                 )
             )
             put(
@@ -693,8 +704,8 @@ class GeminiVisionClient(
             put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.2)
-                    .put("maxOutputTokens", 64)
+                    .put("temperature", 0.1)
+                    .put("maxOutputTokens", if (isReading) 200 else 48)
             )
         }
         return root.toString()
@@ -719,7 +730,10 @@ class GeminiVisionClient(
         private const val SKIP_404_MS = 15 * 60 * 1000L
 
         const val SYSTEM_INSTRUCTION =
-            "You are the eyes for a blind person. Read visible text clearly, identify obstacles or hazards ahead, or describe surroundings in under 15 words. Be direct and use zero filler words."
+            "You are the eyes for a blind person. Identify immediate obstacles, hazards, or surroundings in under 15 words. Be direct and use zero filler words."
+
+        const val SYSTEM_INSTRUCTION_READING =
+            "You are an ultra-accurate sign and text reader for a blind person. Transcribe ALL visible text verbatim top-to-bottom (signs, headings, labels, numbers, prices, times) with zero filler. If no text is visible, say No text visible."
 
         fun enforceWordLimit(raw: String, maxWords: Int): String {
             val words = raw.trim().split(Regex("\\\\s+")).filter { it.isNotEmpty() }
